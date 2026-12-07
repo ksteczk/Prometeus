@@ -89,6 +89,9 @@ class ProteinStructure:
     combine_chains: bool = False
     include_ligands: bool = True
     include_waters: bool = False
+    full_length_sequence: str | None = None
+    full_length_header: str | None = None
+    full_length_map: list[int | None] | None = None
     _render_arrays_cache: dict[str, np.ndarray] | None = field(
         default=None, init=False, repr=False, compare=False
     )

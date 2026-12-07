@@ -76,9 +76,10 @@ QUICK_COLORS_1_TO_9: list[RGB] = [
     (255, 135, 185),   # 9: Pink
 ]
 
-# Temporary colors used in superposition ('s') mode
+# Temporary colors used in superposition ('s') and Mark ('m') modes
 SUPERPOSE_COLOR_1: RGB = (60, 235, 90)    # Green (first picked structure)
 SUPERPOSE_COLOR_2: RGB = (255, 160, 40)   # Orange (second picked structure)
+MARK_COLOR_TEAL: RGB = (0, 220, 220)      # Teal highlight for selected residues in Mark mode
 
 # Standard 3-letter to 1-letter amino acid code mapping
 AA_3TO1: dict[str, str] = {

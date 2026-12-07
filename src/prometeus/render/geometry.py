@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from prometeus.core.constants import (
+    MARK_COLOR_TEAL,
     RGB,
     SUPERPOSE_COLOR_1,
     SUPERPOSE_COLOR_2,
@@ -155,10 +156,33 @@ def _emit_split_lines_vec(
     return out.reshape(-1, 6)
 
 
+def _ss_residue_rgb_array(
+    st: ProteinStructure,
+    ss_colors: tuple[RGB, RGB, RGB],
+) -> np.ndarray:
+    """Return float32 (N_res, 3) colors mapping each residue's sec_struct to SS colors."""
+    helix_rgb = np.array(_norm_rgb(ss_colors[0]), dtype=np.float32)
+    strand_rgb = np.array(_norm_rgb(ss_colors[1]), dtype=np.float32)
+    coil_rgb = np.array(_norm_rgb(ss_colors[2]), dtype=np.float32)
+    arr = np.empty((len(st.residues), 3), dtype=np.float32)
+    for idx, res in enumerate(st.residues):
+        if res.sec_struct == "H":
+            arr[idx] = helix_rgb
+        elif res.sec_struct == "E":
+            arr[idx] = strand_rgb
+        else:
+            arr[idx] = coil_rgb
+    return arr
+
+
 def _build_ca_trace_vertices(
     st: ProteinStructure,
     world: np.ndarray,
     override_rgb: RGB | None,
+    *,
+    color_scheme: str = "user",
+    ss_colors: tuple[RGB, RGB, RGB] | None = None,
+    marked_res_indices: set[int] | None = None,
 ) -> np.ndarray:
     """Vectorized C-alpha trace half-bond segment builder (K*4, 6) float32."""
     ra = st.get_render_arrays()
@@ -180,10 +204,19 @@ def _build_ca_trace_vertices(
         c1 = np.broadcast_to(ov, (len(vis), 3))
         c2 = c1
     else:
-        res_cols = np.ones((len(st.residue_states), 3), dtype=np.float32)
-        for idx, rs in enumerate(st.residue_states):
-            if rs.color is not None:
-                res_cols[idx] = _norm_rgb(rs.color)
+        if color_scheme == "secondary_structure" and ss_colors is not None:
+            res_cols = _ss_residue_rgb_array(st, ss_colors)
+        else:
+            res_cols = np.ones((len(st.residue_states), 3), dtype=np.float32)
+            for idx, rs in enumerate(st.residue_states):
+                if rs.color is not None:
+                    res_cols[idx] = _norm_rgb(rs.color)
+        if marked_res_indices:
+            res_cols = res_cols.copy()
+            teal = np.array(_norm_rgb(MARK_COLOR_TEAL), dtype=np.float32)
+            for r_i in marked_res_indices:
+                if 0 <= r_i < len(res_cols):
+                    res_cols[r_i] = teal
         c1 = res_cols[vis[:, 2]]
         c2 = res_cols[vis[:, 3]]
 
@@ -194,6 +227,10 @@ def _build_all_atom_bond_vertices(
     st: ProteinStructure,
     world: np.ndarray,
     override_rgb: RGB | None,
+    *,
+    color_scheme: str = "user",
+    ss_colors: tuple[RGB, RGB, RGB] | None = None,
+    marked_res_indices: set[int] | None = None,
 ) -> list[np.ndarray]:
     """Fully vectorized builder for backbone, sidechain, and ligand bonds + ion crosses."""
     n_res = len(st.residue_states)
@@ -212,14 +249,35 @@ def _build_all_atom_bond_vertices(
         atom_rgb = np.broadcast_to(np.array(_norm_rgb(override_rgb), dtype=np.float32), (n_atoms, 3))
     else:
         atom_rgb = ra["atom_elem_rgb"].copy()
-        has_col = np.fromiter((rs.color is not None for rs in st.residue_states), dtype=bool, count=n_res)
-        if np.any(has_col):
-            res_col_arr = np.zeros((n_res, 3), dtype=np.float32)
-            for r_i in np.flatnonzero(has_col):
-                res_col_arr[r_i] = _norm_rgb(st.residue_states[int(r_i)].color)
-            atom_res = ra["atom_res_idx"]
-            atom_has_col = has_col[atom_res]
-            atom_rgb[atom_has_col] = res_col_arr[atom_res[atom_has_col]]
+        atom_res = ra["atom_res_idx"]
+        if color_scheme == "secondary_structure" and ss_colors is not None:
+            ss_res_cols = _ss_residue_rgb_array(st, ss_colors)
+            atom_is_prot = ~ra["atom_is_lig"]
+            atom_rgb[atom_is_prot] = ss_res_cols[atom_res[atom_is_prot]]
+            # Keep user/element coloring on ligands
+            lig_has_col = ra["res_is_lig"] & np.fromiter(
+                (rs.color is not None for rs in st.residue_states), dtype=bool, count=n_res
+            )
+            if np.any(lig_has_col):
+                lig_col_arr = np.zeros((n_res, 3), dtype=np.float32)
+                for r_i in np.flatnonzero(lig_has_col):
+                    lig_col_arr[r_i] = _norm_rgb(st.residue_states[int(r_i)].color)
+                atom_lig_col = lig_has_col[atom_res]
+                atom_rgb[atom_lig_col] = lig_col_arr[atom_res[atom_lig_col]]
+        else:
+            has_col = np.fromiter((rs.color is not None for rs in st.residue_states), dtype=bool, count=n_res)
+            if np.any(has_col):
+                res_col_arr = np.zeros((n_res, 3), dtype=np.float32)
+                for r_i in np.flatnonzero(has_col):
+                    res_col_arr[r_i] = _norm_rgb(st.residue_states[int(r_i)].color)
+                atom_has_col = has_col[atom_res]
+                atom_rgb[atom_has_col] = res_col_arr[atom_res[atom_has_col]]
+        if marked_res_indices:
+            marked_res_mask = np.zeros(n_res, dtype=bool)
+            for r_i in marked_res_indices:
+                if 0 <= r_i < n_res:
+                    marked_res_mask[r_i] = True
+            atom_rgb[marked_res_mask[atom_res]] = np.array(_norm_rgb(MARK_COLOR_TEAL), dtype=np.float32)
 
     chunks: list[np.ndarray] = []
     b_kind = ra["b_kind"]
@@ -325,9 +383,17 @@ def _build_all_atom_bond_vertices(
     return chunks
 
 
-def build_structure_line_vertices(st: ProteinStructure, override_rgb: RGB | None = None) -> np.ndarray:
+def build_structure_line_vertices(
+    st: ProteinStructure,
+    override_rgb: RGB | None = None,
+    *,
+    color_scheme: str = "user",
+    ss_colors: tuple[RGB, RGB, RGB] | None = None,
+    ignore_visibility: bool = False,
+    marked_res_indices: set[int] | None = None,
+) -> np.ndarray:
     """Build interleaved float32 GL_LINES buffer (x, y, z, r, g, b) for one ProteinStructure."""
-    if not st.visible:
+    if not ignore_visibility and not st.visible:
         return np.zeros((0, 6), dtype=np.float32)
     world = st.world_coords()
     if len(world) == 0:
@@ -335,11 +401,27 @@ def build_structure_line_vertices(st: ProteinStructure, override_rgb: RGB | None
 
     chunks: list[np.ndarray] = []
 
-    ca_verts = _build_ca_trace_vertices(st, world, override_rgb)
+    ca_verts = _build_ca_trace_vertices(
+        st,
+        world,
+        override_rgb,
+        color_scheme=color_scheme,
+        ss_colors=ss_colors,
+        marked_res_indices=marked_res_indices,
+    )
     if len(ca_verts) > 0:
         chunks.append(ca_verts)
 
-    chunks.extend(_build_all_atom_bond_vertices(st, world, override_rgb))
+    chunks.extend(
+        _build_all_atom_bond_vertices(
+            st,
+            world,
+            override_rgb,
+            color_scheme=color_scheme,
+            ss_colors=ss_colors,
+            marked_res_indices=marked_res_indices,
+        )
+    )
 
     if not chunks:
         return np.zeros((0, 6), dtype=np.float32)
@@ -356,7 +438,7 @@ def build_overlay_line_vertices(project: ProjectState) -> np.ndarray:
         for sid, r_idx in project.selected_residues:
             by_struct.setdefault(sid, []).append(r_idx)
         for st in project.structures:
-            if not st.visible:
+            if not project.is_structure_rendered(st):
                 continue
             r_indices = by_struct.get(st.id)
             if not r_indices:
@@ -404,9 +486,17 @@ def build_scene_line_vertices(project: ProjectState) -> np.ndarray:
     """Build interleaved float32 GL_LINES buffer (x, y, z, r, g, b) for the full project."""
     chunks: list[np.ndarray] = []
     in_sup = project.mode == InteractionMode.SUPERPOSE
+    in_mark = project.mode == InteractionMode.MARK
+    prefs = project.preferences
+    ss_colors = (prefs.ss_helix_color, prefs.ss_strand_color, prefs.ss_coil_color)
+
+    marked_by_struct: dict[str, set[int]] = {}
+    if in_mark and project.selected_residues:
+        for sid, r_idx in project.selected_residues:
+            marked_by_struct.setdefault(sid, set()).add(r_idx)
 
     for st in project.structures:
-        if not st.visible:
+        if not project.is_structure_rendered(st):
             continue
         override_rgb: RGB | None = None
         if in_sup:
@@ -414,7 +504,14 @@ def build_scene_line_vertices(project: ProjectState) -> np.ndarray:
                 override_rgb = SUPERPOSE_COLOR_1
             elif st.id == project.superpose.struct2_id:
                 override_rgb = SUPERPOSE_COLOR_2
-        sv = build_structure_line_vertices(st, override_rgb)
+        sv = build_structure_line_vertices(
+            st,
+            override_rgb,
+            color_scheme=prefs.color_scheme,
+            ss_colors=ss_colors,
+            ignore_visibility=True,
+            marked_res_indices=marked_by_struct.get(st.id) if in_mark else None,
+        )
         if len(sv) > 0:
             chunks.append(sv)
 
@@ -435,7 +532,7 @@ def collect_visible_pick_atoms(
     meta: list[tuple[str, int, int]] = []
 
     for st in project.structures:
-        if not st.visible or len(st.atoms) == 0:
+        if not project.is_structure_rendered(st) or len(st.atoms) == 0:
             continue
         world = st.world_coords()
         ra = st.get_render_arrays()

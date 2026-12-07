@@ -20,6 +20,8 @@ class InteractionMode(Enum):
     DISPLAY = auto()
     HIDE = auto()
     SUPERPOSE = auto()
+    MARK = auto()
+    FIGURE = auto()
 
 
 @dataclass
@@ -35,6 +37,20 @@ class Preferences:
     sequence_color_mode: str = "text"  # "text" | "block"
     autosave_enabled: bool = True
     autosave_interval_minutes: int = 5
+    color_scheme: str = "user"  # "user" | "secondary_structure"
+    ss_helix_color: RGB = (235, 64, 52)
+    ss_strand_color: RGB = (245, 215, 50)
+    ss_coil_color: RGB = (210, 215, 222)
+    line_width: float = 2.0
+    orthographic: bool = True
+    antialiasing: bool = True
+
+    def ss_color_for(self, sec_struct: str) -> RGB:
+        if sec_struct == "H":
+            return self.ss_helix_color
+        if sec_struct == "E":
+            return self.ss_strand_color
+        return self.ss_coil_color
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -42,6 +58,9 @@ class Preferences:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Preferences:
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        for key in ("ss_helix_color", "ss_strand_color", "ss_coil_color"):
+            if key in valid and isinstance(valid[key], (list, tuple)) and len(valid[key]) == 3:
+                valid[key] = (int(valid[key][0]), int(valid[key][1]), int(valid[key][2]))
         return cls(**valid)
 
 
@@ -120,10 +139,24 @@ class ProjectState:
             return
         self.active_structure_id = self.structures[0].id if self.structures else None
 
+    def is_structure_rendered(self, st: ProteinStructure) -> bool:
+        """Return whether a structure should be displayed/picked right now.
+
+        Once both structures (Green & Orange) are picked in SUPERPOSE mode,
+        temporarily isolate only those two structures for a clean alignment view.
+        """
+        if (
+            self.mode == InteractionMode.SUPERPOSE
+            and self.superpose.struct1_id is not None
+            and self.superpose.struct2_id is not None
+        ):
+            return st.id in (self.superpose.struct1_id, self.superpose.struct2_id)
+        return st.visible
+
     def center_of_visible_structures(self) -> np.ndarray:
         pts: list[np.ndarray] = []
         for st in self.structures:
-            if not st.visible:
+            if not self.is_structure_rendered(st):
                 continue
             w = st.world_coords()
             if len(w) > 0:

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -37,6 +38,7 @@ class _LayoutMetrics:
     seq_x0: int
     wrap_width: int
     num_blocks: int
+    header_rows: int
     block_rows: int
     block_h: int
     total_w: int
@@ -57,6 +59,13 @@ class SequenceCanvasWidget(QAbstractScrollArea):
     geometryChanged = Signal()
     exportFastaRequested = Signal()
     structureSuperposeClicked = Signal(str)
+    hoverInfoChanged = Signal(str)
+    showOnlyRequested = Signal(str)
+    showAllRequested = Signal()
+    removeStructureRequested = Signal(str)
+    colorStructureRequested = Signal(str)
+    resetStructureColorRequested = Signal(str)
+    figureMaskChanged = Signal()
 
     def __init__(self, project: ProjectState, parent=None) -> None:
         super().__init__(parent)
@@ -66,8 +75,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setStyleSheet("QAbstractScrollArea { background-color: #000000; border: none; }")
 
-        # Drag state
-        self._drag_kind: str | None = None  # "rmb_res" | "lmb_res" | "mmb_res" | "mmb_gap" | "reorder" | "color"
+        # Drag & interaction state
+        self._drag_kind: str | None = None  # "rmb_res" | "lmb_res" | "mmb_res" | "mmb_gap" | "reorder" | "color" | "mark" | "figure_mask"
         self._drag_row: int = -1
         self._drag_start_col: int = 0
         self._drag_start_vcol: int = 0
@@ -75,6 +84,12 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         self._drag_metrics: _LayoutMetrics | None = None
         self._reorder_target_row: int = -1
         self._color_drag_targets: dict[tuple[str, int], bool] = {}
+        self._color_anchor_col: int | None = None
+        self._mark_base_selection: set[tuple[str, int]] = set()
+        self._fig_drag_start_col: int = 0
+        self._fig_drag_val: bool = True
+        self._fig_before_mask: list[bool] = []
+        self._last_hover_text: str = ""
 
     def _font(self) -> QFont:
         font = QFont("Consolas", self.project.preferences.sequence_font_size)
@@ -87,8 +102,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         char_w = max(6, fm.horizontalAdvance("W"))
         line_h = max(12, fm.height() + 3)
 
-        # Left gutter: 14 chars name + " (A1234) "
-        left_gutter_w = char_w * 23
+        # Left gutter: "*F " + 11 chars name + " (A1234) "
+        left_gutter_w = char_w * 25
         right_gutter_w = char_w * 10
         seq_x0 = left_gutter_w
 
@@ -106,7 +121,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             num_blocks = 1
             total_w = left_gutter_w + wrap_width * char_w + right_gutter_w + 16
 
-        block_rows = n_rows + 2  # sequences + ruler + spacer
+        header_rows = 1 if self.project.mode == InteractionMode.FIGURE else 0
+        block_rows = header_rows + n_rows + 2  # optional figure header + sequences + ruler + spacer
         block_h = block_rows * line_h
         total_h = max(line_h * 4, num_blocks * block_h + 12)
 
@@ -118,6 +134,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             seq_x0=seq_x0,
             wrap_width=wrap_width,
             num_blocks=num_blocks,
+            header_rows=header_rows,
             block_rows=block_rows,
             block_h=block_h,
             total_w=total_w,
@@ -147,7 +164,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
     def _hit_test(self, pos: QPointF, metrics: _LayoutMetrics | None = None) -> tuple[str, int, int, int]:
         """Return (region, row_idx, global_col, virtual_col).
 
-        region is 'name', 'seq', or 'none'.
+        region is 'figure_header', 'name', 'seq', or 'none'.
         """
         m = metrics or self._compute_metrics()
         x = pos.x() + self.horizontalScrollBar().value()
@@ -163,7 +180,16 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         if not self.project.preferences.sequence_wrap:
             block_idx = 0
 
-        local_row = int((y - block_idx * m.block_h) // m.line_h)
+        row_in_block = int((y - block_idx * m.block_h) // m.line_h)
+        if m.header_rows > 0 and row_in_block == 0:
+            if x >= m.seq_x0:
+                local_col = int((x - m.seq_x0) // m.char_w)
+                local_col_clamped = max(0, min(m.wrap_width - 1, local_col))
+                vcol = block_idx * m.wrap_width + local_col_clamped
+                return ("figure_header", -1, vcol, vcol)
+            return ("none", -1, -1, -1)
+
+        local_row = row_in_block - m.header_rows
         if local_row < 0 or local_row >= n_rows:
             return ("none", -1, -1, -1)
 
@@ -216,6 +242,10 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         n_cols = self.project.alignment.num_cols
         color_mode = self.project.preferences.sequence_color_mode
 
+        fig_mask = self.project.alignment.figure_mask
+        in_fig = self.project.mode == InteractionMode.FIGURE
+        in_mark = self.project.mode == InteractionMode.MARK
+
         for b_idx in range(m.num_blocks):
             block_y = 8 + b_idx * m.block_h - sy
             if block_y + m.block_h < 0 or block_y > vp_h:
@@ -224,18 +254,42 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             col_start = b_idx * m.wrap_width
             col_end = min(n_cols, col_start + m.wrap_width)
 
+            if in_fig and m.header_rows > 0:
+                hdr_text_y = block_y + fm.ascent() + 1
+                painter.setPen(QColor(74, 222, 128))
+                painter.drawText(6 - sx, hdr_text_y, "Figure blocks:")
+                sq_size = max(6, min(m.char_w - 2, m.line_h - 4))
+                for c in range(col_start, col_end):
+                    cell_x = m.seq_x0 + (c - col_start) * m.char_w - sx
+                    if cell_x + m.char_w < 0 or cell_x > self.viewport().width():
+                        continue
+                    active_col = c < len(fig_mask) and fig_mask[c]
+                    if active_col:
+                        painter.fillRect(
+                            QRectF(cell_x, block_y + m.line_h, m.char_w, len(rows) * m.line_h),
+                            QColor(34, 197, 94, 34),
+                        )
+                    sq_x = cell_x + (m.char_w - sq_size) * 0.5
+                    sq_y = block_y + (m.line_h - sq_size) * 0.5
+                    if active_col:
+                        painter.fillRect(QRectF(sq_x, sq_y, sq_size, sq_size), QColor(34, 197, 94))
+                        painter.setPen(QPen(QColor(187, 247, 208), 1))
+                    else:
+                        painter.setPen(QPen(QColor(110, 120, 135), 1))
+                    painter.drawRect(QRectF(sq_x, sq_y, sq_size, sq_size))
+
             for r_idx, row in enumerate(rows):
                 st = self.project.structure_by_id(row.structure_id)
                 if st is None:
                     continue
-                row_y = block_y + r_idx * m.line_h
+                row_y = block_y + (m.header_rows + r_idx) * m.line_h
                 text_y = row_y + fm.ascent() + 1
 
-                # Left gutter: name + start tag
+                # Left gutter: * + F badge + name + start tag
                 left_tag, right_tag = self._edge_labels(r_idx, col_start, col_end)
                 short_name = st.name[:11]
                 is_active = st.id == self.project.active_structure_id
-                prefix = "* " if is_active else "  "
+                prefix = "*" if is_active else " "
                 if self.project.mode == InteractionMode.SUPERPOSE:
                     if st.id == self.project.superpose.struct1_id:
                         name_col = QColor(*SUPERPOSE_COLOR_1)
@@ -251,7 +305,12 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                         QColor(40, 75, 110),
                     )
                 painter.setPen(name_col)
-                painter.drawText(6 - sx, text_y, f"{prefix}{short_name:<11} {left_tag}")
+                painter.drawText(6 - sx, text_y, prefix)
+                if st.full_length_sequence:
+                    painter.setPen(QColor(250, 204, 21))
+                    painter.drawText(6 + m.char_w - sx, text_y, "F")
+                painter.setPen(name_col)
+                painter.drawText(6 + m.char_w * 3 - sx, text_y, f"{short_name:<11} {left_tag}")
 
                 # Sequence columns
                 for c in range(col_start, col_end):
@@ -266,19 +325,27 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                         res_idx = st.protein_residue_indices[cell_val]
                         res = st.residues[res_idx]
                         rs = st.residue_states[res_idx]
+                        is_marked = (st.id, res_idx) in self.project.selected_residues
                         ch = res.one_letter
-                        if rs.color is not None and color_mode == "block":
-                            bg = QColor(*rs.color)
+                        prefs = self.project.preferences
+                        if prefs.color_scheme == "secondary_structure":
+                            eff_col: RGB | None = prefs.ss_color_for(res.sec_struct)
+                        else:
+                            eff_col = rs.color
+                        if is_marked and in_mark:
+                            painter.fillRect(QRectF(cell_x, row_y, m.char_w, m.line_h), QColor(0, 200, 200, 55))
+                        if eff_col is not None and color_mode == "block":
+                            bg = QColor(*eff_col)
                             painter.fillRect(QRectF(cell_x, row_y, m.char_w, m.line_h), bg)
-                            lum = 0.299 * rs.color[0] + 0.587 * rs.color[1] + 0.114 * rs.color[2]
+                            lum = 0.299 * eff_col[0] + 0.587 * eff_col[1] + 0.114 * eff_col[2]
                             painter.setPen(QColor(0, 0, 0) if lum > 145 else QColor(255, 255, 255))
-                        elif rs.color is not None:
-                            painter.setPen(QColor(*rs.color))
+                        elif eff_col is not None:
+                            painter.setPen(QColor(*eff_col))
                         else:
                             painter.setPen(QColor(230, 230, 230))
                         painter.drawText(cell_x, text_y, ch)
 
-                        if (st.id, res_idx) in self.project.selected_residues:
+                        if is_marked:
                             painter.setPen(QPen(QColor(0, 240, 240), 1))
                             painter.drawRect(QRectF(cell_x, row_y, m.char_w - 1, m.line_h - 1))
 
@@ -288,7 +355,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                 painter.drawText(right_x, text_y, right_tag)
 
             # Bottom Insight II tick ruler under this block
-            ruler_y = block_y + len(rows) * m.line_h + 3
+            ruler_y = block_y + (m.header_rows + len(rows)) * m.line_h + 3
             ruler_x0 = m.seq_x0 - sx
             ruler_x1 = m.seq_x0 + max(1, col_end - col_start) * m.char_w - sx
             painter.setPen(QPen(QColor(135, 145, 160), 1))
@@ -304,18 +371,140 @@ class SequenceCanvasWidget(QAbstractScrollArea):
     # Mouse interaction (Insight II + Color mode + Reorder)
     # ------------------------------------------------------------------
 
+    def _emit_hover(self, text: str) -> None:
+        if text != self._last_hover_text:
+            self._last_hover_text = text
+            self.hoverInfoChanged.emit(text)
+
+    def _collect_column_targets(self, col_a: int, col_b: int) -> list[tuple[str, int]]:
+        c0 = max(0, min(col_a, col_b))
+        c1 = max(col_a, col_b)
+        targets: list[tuple[str, int]] = []
+        for row in self.project.alignment.rows:
+            st = self.project.structure_by_id(row.structure_id)
+            if st is None:
+                continue
+            limit = min(c1 + 1, len(row.cells))
+            for c in range(c0, limit):
+                cell_val = row.cells[c]
+                if cell_val is not None and 0 <= cell_val < len(st.protein_residue_indices):
+                    targets.append((st.id, st.protein_residue_indices[cell_val]))
+        return targets
+
+    def _show_name_context_menu(self, structure_id: str, global_pos) -> None:
+        st = self.project.structure_by_id(structure_id)
+        if st is None:
+            return
+        menu = QMenu(self)
+        act_col = menu.addAction(f"Color Whole '{st.name}'...")
+        act_elem = menu.addAction(f"Reset '{st.name}' to Element Colors")
+        menu.addSeparator()
+        act_only = menu.addAction(f"Show Only '{st.name}'")
+        act_all = menu.addAction("Show All Structures")
+        menu.addSeparator()
+        act_remove = menu.addAction(f"Remove '{st.name}' from Project")
+        chosen = menu.exec(global_pos)
+        if chosen == act_col:
+            self.colorStructureRequested.emit(st.id)
+        elif chosen == act_elem:
+            self.resetStructureColorRequested.emit(st.id)
+        elif chosen == act_only:
+            self.showOnlyRequested.emit(st.id)
+        elif chosen == act_all:
+            self.showAllRequested.emit()
+        elif chosen == act_remove:
+            self.removeStructureRequested.emit(st.id)
+
+    def leaveEvent(self, event) -> None:
+        self._emit_hover("")
+        super().leaveEvent(event)
+
+    def _apply_mark_rect(self, r0: int, c0: int, r1: int, c1: int) -> None:
+        lo_r, hi_r = max(0, min(r0, r1)), min(len(self.project.alignment.rows) - 1, max(r0, r1))
+        lo_c, hi_c = max(0, min(c0, c1)), max(c0, c1)
+        new_sel = set(self._mark_base_selection)
+        for ri in range(lo_r, hi_r + 1):
+            row = self.project.alignment.rows[ri]
+            st = self.project.structure_by_id(row.structure_id)
+            if st is None:
+                continue
+            limit = min(hi_c + 1, len(row.cells))
+            for ci in range(lo_c, limit):
+                val = row.cells[ci]
+                if val is not None and 0 <= val < len(st.protein_residue_indices):
+                    new_sel.add((st.id, st.protein_residue_indices[val]))
+        if new_sel != self.project.selected_residues:
+            self.project.selected_residues = new_sel
+            self.project.notify("selection")
+
+    def _apply_figure_range(self, cur_col: int) -> None:
+        aln = self.project.alignment
+        aln._normalize_lengths()
+        aln.figure_mask = list(self._fig_before_mask)
+        lo_c = max(0, min(self._fig_drag_start_col, cur_col))
+        hi_c = min(aln.num_cols - 1, max(self._fig_drag_start_col, cur_col))
+        aln.set_figure_columns(range(lo_c, hi_c + 1), self._fig_drag_val)
+        self.viewport().update()
+        self.figureMaskChanged.emit()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if not self.project.alignment.rows:
             return
         m = self._compute_metrics()
         region, row_idx, gcol, vcol = self._hit_test(event.position(), m)
+        mods = event.modifiers()
+
+        if region == "figure_header" and event.button() == Qt.LeftButton:
+            aln = self.project.alignment
+            aln._normalize_lengths()
+            if 0 <= gcol < aln.num_cols:
+                self._drag_kind = "figure_mask"
+                self._fig_drag_start_col = gcol
+                self._fig_before_mask = list(aln.figure_mask)
+                self._fig_drag_val = not bool(aln.figure_mask[gcol])
+                self._apply_figure_range(gcol)
+            event.accept()
+            return
+
         if region == "none" or row_idx < 0:
             return
 
         row = self.project.alignment.rows[row_idx]
-        if row.structure_id != self.project.active_structure_id:
-            self.project.active_structure_id = row.structure_id
-            self.project.notify("selection")
+
+        if region == "name" and event.button() == Qt.RightButton:
+            if row.structure_id != self.project.active_structure_id:
+                self.project.active_structure_id = row.structure_id
+                self.project.notify("selection")
+            self._show_name_context_menu(row.structure_id, event.globalPosition().toPoint())
+            event.accept()
+            return
+
+        if self.project.mode == InteractionMode.MARK and event.button() == Qt.LeftButton:
+            if region == "name":
+                if row.structure_id != self.project.active_structure_id:
+                    self.project.active_structure_id = row.structure_id
+                    self.project.notify("selection")
+                event.accept()
+                return
+            if region == "seq":
+                self._drag_kind = "mark"
+                self._drag_row = row_idx
+                self._drag_start_col = gcol
+                self._mark_base_selection = (
+                    set(self.project.selected_residues) if (mods & (Qt.ControlModifier | Qt.ShiftModifier)) else set()
+                )
+                self._apply_mark_rect(row_idx, gcol, row_idx, gcol)
+                event.accept()
+                return
+
+        if not (
+            self.project.mode in (InteractionMode.COLOR, InteractionMode.MARK)
+            and region == "seq"
+            and (mods & (Qt.ControlModifier | Qt.ShiftModifier))
+        ):
+            if row.structure_id != self.project.active_structure_id:
+                self.project.active_structure_id = row.structure_id
+                self.project.notify("selection")
 
         if self.project.mode == InteractionMode.SUPERPOSE and event.button() == Qt.LeftButton:
             self.structureSuperposeClicked.emit(row.structure_id)
@@ -324,6 +513,28 @@ class SequenceCanvasWidget(QAbstractScrollArea):
 
         # Color mode: paint residues in sequence window -> immediately syncs 3D
         if self.project.mode == InteractionMode.COLOR and event.button() == Qt.LeftButton and region == "seq":
+            if (mods & Qt.ShiftModifier) and self._color_anchor_col is not None:
+                targets = self._collect_column_targets(self._color_anchor_col, gcol)
+                if targets:
+                    self.project.execute(
+                        ColorResiduesCommand(targets, self.project.active_color, "Color alignment column range"),
+                        topic="color",
+                    )
+                self._color_anchor_col = gcol
+                event.accept()
+                return
+            if mods & Qt.ControlModifier:
+                targets = self._collect_column_targets(gcol, gcol)
+                if targets:
+                    self.project.execute(
+                        ColorResiduesCommand(targets, self.project.active_color, "Color alignment column"),
+                        topic="color",
+                    )
+                self._color_anchor_col = gcol
+                event.accept()
+                return
+
+            self._color_anchor_col = gcol
             self._drag_kind = "color"
             self._color_drag_targets.clear()
             self._paint_cell_if_residue(row_idx, gcol)
@@ -383,6 +594,34 @@ class SequenceCanvasWidget(QAbstractScrollArea):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_kind is None:
+            if event.buttons() == Qt.NoButton and self.project.alignment.rows:
+                region, row_idx, gcol, _vcol = self._hit_test(event.position())
+                if region == "seq" and 0 <= row_idx < len(self.project.alignment.rows):
+                    row = self.project.alignment.rows[row_idx]
+                    if 0 <= gcol < len(row.cells) and row.cells[gcol] is not None:
+                        st = self.project.structure_by_id(row.structure_id)
+                        if st is not None:
+                            res = st.residues[st.protein_residue_indices[row.cells[gcol]]]
+                            ins = res.ins_code.strip()
+                            self._emit_hover(
+                                f"{st.name} | Chain {res.chain_id} | {res.res_name} {res.seq_num}{ins} ({res.one_letter})"
+                            )
+                            return
+                self._emit_hover("")
+            return
+
+        if self._drag_kind == "figure_mask":
+            region, _row_idx, gcol, _vcol = self._hit_test(event.position())
+            if gcol >= 0:
+                self._apply_figure_range(gcol)
+            event.accept()
+            return
+
+        if self._drag_kind == "mark":
+            region, row_idx, gcol, _vcol = self._hit_test(event.position())
+            if row_idx >= 0 and gcol >= 0:
+                self._apply_mark_rect(self._drag_row, self._drag_start_col, row_idx, gcol)
+            event.accept()
             return
 
         if self._drag_kind == "color":
@@ -470,12 +709,23 @@ class SequenceWindow(QWidget):
     """Independent Insight II-style Sequence Alignment window."""
 
     exportFastaRequested = Signal()
+    exportDocxRequested = Signal()
+    hoverInfoChanged = Signal(str)
+    showOnlyRequested = Signal(str)
+    showAllRequested = Signal()
+    removeStructureRequested = Signal(str)
+    colorStructureRequested = Signal(str)
+    resetStructureColorRequested = Signal(str)
+    markModeRequested = Signal()
+    figureModeRequested = Signal()
+    fitBySelectionRequested = Signal()
+    figureMaskChanged = Signal()
 
     def __init__(self, project: ProjectState, parent=None) -> None:
         super().__init__(parent)
         self.project = project
         self.setWindowTitle("Prometeus — Sequence Alignment")
-        self.resize(960, 480)
+        self.resize(1020, 480)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -485,9 +735,9 @@ class SequenceWindow(QWidget):
         bar.setStyleSheet("background-color: #161a20; color: #dbe2ec; border-bottom: 1px solid #30363d;")
         bar_layout = QHBoxLayout(bar)
         bar_layout.setContentsMargins(8, 5, 8, 5)
-        bar_layout.setSpacing(10)
+        bar_layout.setSpacing(8)
 
-        self.chk_wrap = QCheckBox("Wrap lines")
+        self.chk_wrap = QCheckBox("Wrap")
         self.chk_wrap.setChecked(project.preferences.sequence_wrap)
         self.chk_wrap.toggled.connect(self._on_wrap_toggled)
         bar_layout.addWidget(self.chk_wrap)
@@ -499,7 +749,6 @@ class SequenceWindow(QWidget):
         self.spin_font.valueChanged.connect(self._on_font_changed)
         bar_layout.addWidget(self.spin_font)
 
-        bar_layout.addWidget(QLabel("Color style:"))
         self.combo_style = QComboBox()
         self.combo_style.addItem("Colored Letters", "text")
         self.combo_style.addItem("Colored Blocks", "block")
@@ -509,18 +758,45 @@ class SequenceWindow(QWidget):
         self.combo_style.currentIndexChanged.connect(self._on_color_style_changed)
         bar_layout.addWidget(self.combo_style)
 
-        btn_fasta = QPushButton("Export FASTA...")
+        self.btn_mark = QPushButton("Mark [m]")
+        self.btn_mark.setToolTip("Mark blocks across sequences for Fit by Selection")
+        self.btn_mark.clicked.connect(self.markModeRequested.emit)
+        bar_layout.addWidget(self.btn_mark)
+
+        self.btn_fit_sel = QPushButton("Fit by Sel")
+        self.btn_fit_sel.setToolTip("Superpose structures using currently marked residues")
+        self.btn_fit_sel.clicked.connect(self.fitBySelectionRequested.emit)
+        bar_layout.addWidget(self.btn_fit_sel)
+
+        self.btn_figure = QPushButton("Figure [f]")
+        self.btn_figure.setToolTip("Mark alignment blocks for publication DOCX export")
+        self.btn_figure.clicked.connect(self.figureModeRequested.emit)
+        bar_layout.addWidget(self.btn_figure)
+
+        btn_fasta = QPushButton("FASTA...")
         btn_fasta.clicked.connect(self.exportFastaRequested.emit)
         bar_layout.addWidget(btn_fasta)
 
+        btn_docx = QPushButton("DOCX...")
+        btn_docx.setToolTip("Export publication alignment figure (.docx)")
+        btn_docx.clicked.connect(self.exportDocxRequested.emit)
+        bar_layout.addWidget(btn_docx)
+
         bar_layout.addStretch(1)
-        hint = QLabel("Click seq: set ref | RMB: shift right/pull left | LMB: shift left/pull right | MMB: move row/gap | Drag name: reorder")
+        hint = QLabel("c+Ctrl/Shift: col/range | m: mark | f: fig blocks | L/R/M drag: align")
         hint.setStyleSheet("color: #8b949e; font-size: 11px;")
         bar_layout.addWidget(hint)
 
         root.addWidget(bar)
 
         self.canvas = SequenceCanvasWidget(project, self)
+        self.canvas.hoverInfoChanged.connect(self.hoverInfoChanged.emit)
+        self.canvas.showOnlyRequested.connect(self.showOnlyRequested.emit)
+        self.canvas.showAllRequested.connect(self.showAllRequested.emit)
+        self.canvas.removeStructureRequested.connect(self.removeStructureRequested.emit)
+        self.canvas.colorStructureRequested.connect(self.colorStructureRequested.emit)
+        self.canvas.resetStructureColorRequested.connect(self.resetStructureColorRequested.emit)
+        self.canvas.figureMaskChanged.connect(self.figureMaskChanged.emit)
         root.addWidget(self.canvas, 1)
 
     def _on_wrap_toggled(self, checked: bool) -> None:

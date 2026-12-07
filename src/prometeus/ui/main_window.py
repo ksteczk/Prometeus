@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import QEvent, QTimer, Qt, QUrl
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -28,24 +30,31 @@ from prometeus import __version__
 from prometeus.core.commands import (
     AddStructuresCommand,
     AlignmentSnapshotCommand,
+    BatchSuperposeCommand,
     ColorResiduesCommand,
+    DeleteResiduesCommand,
+    RemoveStructureCommand,
     SuperposeCommand,
     VisibilityCommand,
 )
 from prometeus.core.constants import QUICK_COLORS_1_TO_9, RGB
+from prometeus.core.full_length import match_full_length_sequences, parse_fasta_file
+from prometeus.core.io.docx_export import export_alignment_docx
 from prometeus.core.io.project_io import load_project, save_project
+from prometeus.core.io.spdbv_io import import_spdbv_project
 from prometeus.core.io.structure_io import (
     export_all_structures_pdb,
     inspect_structure_file,
-    load_structures_from_file,
+    load_structures_from_inspection,
 )
 from prometeus.core.project import InteractionMode, ProjectState
 from prometeus.core.superposition import kabsch_superpose, tmalign_superpose
 from prometeus.render.gl_canvas import MolCanvasWidget
 from prometeus.ui.control_panel import ControlPanelWindow
-from prometeus.ui.dialogs import LoadStructureDialog, PreferencesDialog
+from prometeus.ui.dialogs import ExportDocxDialog, LoadStructureDialog, PreferencesDialog
 from prometeus.ui.popups import ColorMatrixPopup, DisplayModePopup
 from prometeus.ui.sequence_win import SequenceWindow
+from prometeus.ui.splash import load_clean_splash_pixmap
 
 _SUPPORTED_STRUCT_EXTS = (".pdb", ".ent", ".cif", ".mmcif", ".pdb.gz", ".cif.gz", ".mmcif.gz", ".ent.gz")
 
@@ -99,20 +108,63 @@ class MainWindow(QMainWindow):
 
         self._build_menus()
         self._build_toolbar()
-        self.setStatusBar(QStatusBar(self))
-        self.statusBar().showMessage("Ready — Drop PDB/mmCIF files here or use File -> Open")
+        sb = QStatusBar(self)
+        sb.setStyleSheet("QStatusBar { color: #111111; } QStatusBar::item { border: none; }")
+        self.setStatusBar(sb)
+        self._lbl_hover_info = QLabel("Hover: —", self)
+        self._lbl_hover_info.setStyleSheet("color: #111111; font-weight: bold; padding: 0 8px;")
+        self._lbl_mode_info = QLabel("Mode: NAVIGATE", self)
+        self._lbl_mode_info.setStyleSheet("color: #15803d; font-weight: bold; padding: 0 8px;")
+        self._lbl_cam_info = QLabel("", self)
+        self._lbl_cam_info.setStyleSheet("color: #111111; padding: 0 8px;")
+        self._lbl_version = QLabel(f"Prometeus v{__version__}", self)
+        self._lbl_version.setStyleSheet("color: #111111; padding: 0 6px;")
+        sb.addPermanentWidget(self._lbl_hover_info)
+        sb.addPermanentWidget(self._lbl_mode_info)
+        sb.addPermanentWidget(self._lbl_cam_info)
+        sb.addPermanentWidget(self._lbl_version)
+        sb.showMessage("Ready — Drop PDB/mmCIF files here or use File -> Open")
+
+        # Sync initial camera projection with preferences
+        self.canvas.camera.orthographic = bool(self.project.preferences.orthographic)
 
         # Wire signals
         self.project.add_listener(self._on_project_changed)
         self.canvas.atomColorClicked.connect(self._on_canvas_color_click)
         self.canvas.atomDisplayClicked.connect(self._on_canvas_display_click)
         self.canvas.atomSuperposeClicked.connect(self._on_canvas_superpose_click)
-        self.canvas.selectionChanged.connect(lambda: self.sequence_win.canvas.viewport().update())
+        self.canvas.selectionChanged.connect(
+            lambda: (
+                self.sequence_win.canvas.viewport().update(),
+                self.control_panel.refresh_selection(),
+                self._update_status_indicators(),
+            )
+        )
         self.canvas.statusMessage.connect(lambda msg: self.statusBar().showMessage(msg, 5000))
+        self.canvas.hoverInfoChanged.connect(self._on_hover_info_changed)
+        self.canvas.cameraChanged.connect(self._update_status_indicators)
         self.sequence_win.exportFastaRequested.connect(self.export_fasta_dialog)
+        self.sequence_win.exportDocxRequested.connect(self.export_docx_dialog)
+        self.sequence_win.hoverInfoChanged.connect(self._on_hover_info_changed)
+        self.sequence_win.showOnlyRequested.connect(self.control_panel.show_only_active)
+        self.sequence_win.showAllRequested.connect(self.control_panel.show_all_structures)
+        self.sequence_win.removeStructureRequested.connect(
+            lambda sid: self.project.execute(RemoveStructureCommand(sid), topic="all")
+        )
+        self.sequence_win.colorStructureRequested.connect(
+            lambda sid: self.control_panel.color_structure(sid, prompt=True)
+        )
+        self.sequence_win.resetStructureColorRequested.connect(
+            lambda sid: self.control_panel.color_structure(sid, None, prompt=False)
+        )
+        self.sequence_win.markModeRequested.connect(self._enter_mark_mode)
+        self.sequence_win.figureModeRequested.connect(self._enter_figure_mode)
+        self.sequence_win.fitBySelectionRequested.connect(self.fit_by_selection)
+        self.sequence_win.figureMaskChanged.connect(self.canvas.update_hud)
         self.sequence_win.canvas.structureSuperposeClicked.connect(self._on_sequence_superpose_click)
         self.control_panel.resetPivotRequested.connect(self.canvas.reset_pivot_to_center_of_mass)
         self.control_panel.fitViewRequested.connect(self.canvas.fit_view)
+        self.control_panel.fitBySelectionRequested.connect(self.fit_by_selection)
 
         # Global one-hand shortcut filter across all 3 windows
         app = QApplication.instance()
@@ -122,6 +174,8 @@ class MainWindow(QMainWindow):
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self.perform_autosave)
         self._sync_autosave_timer()
+        self._sync_view_controls()
+        self._update_status_indicators()
 
         self._refresh_all("all")
         self._dirty_since_autosave = False
@@ -138,12 +192,22 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
 
         m_file = mb.addMenu("&File")
+        act_new = m_file.addAction("New Project")
+        act_new.triggered.connect(self.new_project)
+
         act_open = m_file.addAction("Open Structure(s)...")
         act_open.setShortcut(QKeySequence.Open)
         act_open.triggered.connect(self.open_structures_dialog)
 
         act_open_proj = m_file.addAction("Open Project (.prometeus)...")
         act_open_proj.triggered.connect(self.open_project_dialog)
+
+        act_full_len = m_file.addAction("Load Full-Length Sequences (FASTA)...")
+        act_full_len.triggered.connect(self.load_full_length_sequences_dialog)
+
+        m_import = m_file.addMenu("&Import")
+        self.act_import_spdbv = m_import.addAction("Import SPDBV Project (.pdb)...")
+        self.act_import_spdbv.triggered.connect(self.import_spdbv_dialog)
 
         act_save_proj = m_file.addAction("Save Project")
         act_save_proj.setShortcut(QKeySequence.Save)
@@ -156,6 +220,9 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         act_fasta = m_file.addAction("Export Sequence Alignment (FASTA)...")
         act_fasta.triggered.connect(self.export_fasta_dialog)
+
+        act_docx = m_file.addAction("Export Alignment Figure (DOCX)...")
+        act_docx.triggered.connect(self.export_docx_dialog)
 
         act_pdb_export = m_file.addAction("Export Superposed Structures (PDB)...")
         act_pdb_export.triggered.connect(self.export_structures_pdb_dialog)
@@ -174,14 +241,53 @@ class MainWindow(QMainWindow):
         self.act_redo.triggered.connect(self.project.redo)
 
         m_edit.addSeparator()
+        act_del_sel = m_edit.addAction("Delete Selected Residues [Del]")
+        act_del_sel.triggered.connect(self.delete_selected_residues)
+
+        act_del_struct = m_edit.addAction("Remove Active Structure")
+        act_del_struct.triggered.connect(self.remove_active_structure)
+
         act_clear_sel = m_edit.addAction("Clear Residue Selection")
         act_clear_sel.triggered.connect(self._clear_selection)
+
+        m_edit.addSeparator()
+        act_col_sel = m_edit.addAction("Color Selected Residues...")
+        act_col_sel.triggered.connect(self.color_selected_residues_dialog)
+        act_reset_sel = m_edit.addAction("Reset Selected Residues to Element Colors")
+        act_reset_sel.triggered.connect(self.reset_selected_residues_color)
+        act_col_struct = m_edit.addAction("Color Active Structure...")
+        act_col_struct.triggered.connect(self.color_active_structure_dialog)
+        act_reset_struct = m_edit.addAction("Reset Active Structure to Element Colors")
+        act_reset_struct.triggered.connect(self.reset_active_structure_color)
 
         m_view = mb.addMenu("&View")
         act_fit = m_view.addAction("Fit All Visible Structures")
         act_fit.triggered.connect(self.canvas.fit_view)
         act_pivot = m_view.addAction("Reset Rotation Pivot to Center of Mass")
         act_pivot.triggered.connect(self.canvas.reset_pivot_to_center_of_mass)
+        m_view.addSeparator()
+        act_show_only = m_view.addAction("Show Only Active Structure (*)")
+        act_show_only.triggered.connect(lambda: self.control_panel.show_only_active())
+        act_show_all = m_view.addAction("Show All Structures")
+        act_show_all.triggered.connect(self.control_panel.show_all_structures)
+        m_view.addSeparator()
+        act_bb_on = m_view.addAction("Show All Backbone (BB)")
+        act_bb_on.triggered.connect(lambda: self.control_panel.set_all_aspect("backbone", True))
+        act_bb_off = m_view.addAction("Hide All Backbone (BB)")
+        act_bb_off.triggered.connect(lambda: self.control_panel.set_all_aspect("backbone", False))
+        act_sc_on = m_view.addAction("Show All Sidechains (SC)")
+        act_sc_on.triggered.connect(lambda: self.control_panel.set_all_aspect("sidechain", True))
+        act_sc_off = m_view.addAction("Hide All Sidechains (SC)")
+        act_sc_off.triggered.connect(lambda: self.control_panel.set_all_aspect("sidechain", False))
+        m_view.addSeparator()
+        self.act_ss_color = m_view.addAction("Color by Secondary Structure")
+        self.act_ss_color.setCheckable(True)
+        self.act_ss_color.toggled.connect(self._set_secondary_structure_coloring)
+        self.act_ortho = m_view.addAction("Orthographic Projection")
+        self.act_ortho.setCheckable(True)
+        self.act_ortho.toggled.connect(self._set_orthographic_projection)
+        act_fig_mode = m_view.addAction("Mark Figure Blocks Mode [f]")
+        act_fig_mode.triggered.connect(self._enter_figure_mode)
 
         m_sup = mb.addMenu("&Superpose")
         act_sup_mode = m_sup.addAction("Enter Superpose Mode [s]")
@@ -190,6 +296,12 @@ class MainWindow(QMainWindow):
         act_sup_apply.triggered.connect(self._apply_manual_kabsch)
         act_sup_auto = m_sup.addAction("Prepare Auto TM-align [a]")
         act_sup_auto.triggered.connect(self._arm_auto_tmalign)
+        m_sup.addSeparator()
+        act_mark_mode = m_sup.addAction("Mark Selection Mode [m]")
+        act_mark_mode.triggered.connect(self._enter_mark_mode)
+        act_fit_sel = m_sup.addAction("Fit by Selection")
+        act_fit_sel.triggered.connect(self.fit_by_selection)
+        m_sup.addSeparator()
         act_sup_cancel = m_sup.addAction("Cancel / Navigate Mode [Esc]")
         act_sup_cancel.triggered.connect(self._exit_to_navigate)
 
@@ -202,6 +314,10 @@ class MainWindow(QMainWindow):
         m_set = mb.addMenu("&Settings")
         act_prefs = m_set.addAction("Preferences...")
         act_prefs.triggered.connect(self.open_preferences_dialog)
+
+        m_help = mb.addMenu("&Help")
+        act_about = m_help.addAction("About Prometeus")
+        act_about.triggered.connect(self._show_about_dialog)
 
     def _build_toolbar(self) -> None:
         tb = QToolBar("Quick Controls", self)
@@ -225,7 +341,9 @@ class MainWindow(QMainWindow):
             btn.setFixedSize(26, 26)
             lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
             fg = "#111111" if lum > 145 else "#ffffff"
-            btn.setToolTip(f"Color {idx} (in 'c' mode press '{idx}', Shift-click to paint selection)")
+            btn.setToolTip(
+                f"Color {idx} (in 'c' mode press '{idx}' | Shift-click: paint selection | Ctrl-click: color whole * protein)"
+            )
             btn.setStyleSheet(
                 f"QPushButton {{ background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]}); color: {fg}; "
                 "font-weight: bold; border: 1px solid #30363d; border-radius: 3px; }"
@@ -236,7 +354,9 @@ class MainWindow(QMainWindow):
 
         btn_reset_col = QPushButton("0", self)
         btn_reset_col.setFixedSize(26, 26)
-        btn_reset_col.setToolTip("Reset to element colors [0] (Shift-click to reset selection)")
+        btn_reset_col.setToolTip(
+            "Reset to element colors [0] (Shift-click: reset selection | Ctrl-click: reset whole * protein)"
+        )
         btn_reset_col.setStyleSheet(
             "QPushButton { background-color: #2b313a; color: #f0f4f8; font-weight: bold; "
             "border: 1px solid #6b7688; border-radius: 3px; }"
@@ -255,6 +375,16 @@ class MainWindow(QMainWindow):
         btn_sup.clicked.connect(self._enter_superpose_mode)
         tb.addWidget(btn_sup)
 
+        btn_mark = QPushButton("Mark [m]", self)
+        btn_mark.setToolTip("Mark blocks in Sequence/Control Panel/3D for Fit by Selection")
+        btn_mark.clicked.connect(self._enter_mark_mode)
+        tb.addWidget(btn_mark)
+
+        btn_fit_sel = QPushButton("Fit by Sel", self)
+        btn_fit_sel.setToolTip("Superpose structures using currently marked residues onto (*) reference")
+        btn_fit_sel.clicked.connect(self.fit_by_selection)
+        tb.addWidget(btn_fit_sel)
+
         btn_pivot = QPushButton("Reset Pivot", self)
         btn_pivot.clicked.connect(self.canvas.reset_pivot_to_center_of_mass)
         tb.addWidget(btn_pivot)
@@ -262,6 +392,14 @@ class MainWindow(QMainWindow):
         btn_fit = QPushButton("Fit", self)
         btn_fit.clicked.connect(self.canvas.fit_view)
         tb.addWidget(btn_fit)
+
+        tb.addSeparator()
+
+        self.btn_ss_color = QPushButton("SS Color", self)
+        self.btn_ss_color.setCheckable(True)
+        self.btn_ss_color.setToolTip("Toggle between User Coloring and Secondary Structure Coloring")
+        self.btn_ss_color.toggled.connect(self._set_secondary_structure_coloring)
+        tb.addWidget(self.btn_ss_color)
 
         tb.addSeparator()
 
@@ -288,9 +426,10 @@ class MainWindow(QMainWindow):
         if isinstance(focus, (QLineEdit, QAbstractSpinBox)):
             return False
 
-        # Only intercept when one of our app windows is active
+        # Only intercept when one of our app windows is active (or None in headless unit tests)
         active_win = QApplication.activeWindow()
-        if active_win not in (self, self.sequence_win, self.control_panel, self._active_popup):
+        own_windows = {w for w in (self, self.sequence_win, self.control_panel, self._active_popup) if w is not None}
+        if active_win is not None and active_win not in own_windows:
             return False
 
         key = event.key()
@@ -303,9 +442,12 @@ class MainWindow(QMainWindow):
                 Qt.Key_H,
                 Qt.Key_S,
                 Qt.Key_A,
+                Qt.Key_M,
+                Qt.Key_F,
                 Qt.Key_Escape,
                 Qt.Key_Return,
                 Qt.Key_Enter,
+                Qt.Key_Delete,
                 Qt.Key_0,
             ) or (Qt.Key_1 <= key <= Qt.Key_9):
                 return True
@@ -332,6 +474,10 @@ class MainWindow(QMainWindow):
             self._exit_to_navigate()
             return True
 
+        if key == Qt.Key_Delete and not (mods & Qt.ControlModifier):
+            self.delete_selected_residues()
+            return True
+
         if key == Qt.Key_C:
             self._trigger_color_mode_popup()
             return True
@@ -346,6 +492,14 @@ class MainWindow(QMainWindow):
 
         if key == Qt.Key_S and not (mods & Qt.ControlModifier):
             self._enter_superpose_mode()
+            return True
+
+        if key == Qt.Key_M and not (mods & Qt.ControlModifier):
+            self._enter_mark_mode()
+            return True
+
+        if key == Qt.Key_F and not (mods & Qt.ControlModifier):
+            self._enter_figure_mode()
             return True
 
         if key == Qt.Key_A and self.project.mode == InteractionMode.SUPERPOSE:
@@ -385,17 +539,33 @@ class MainWindow(QMainWindow):
     def _exit_to_navigate(self) -> None:
         self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_mark = self.project.mode == InteractionMode.MARK
+        was_fig = self.project.mode == InteractionMode.FIGURE
         self.project.mode = InteractionMode.NAVIGATE
         self.project.superpose.reset()
-        self.canvas.mark_geometry_dirty(structure_ids=None if was_sup else set())
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        self.canvas.mark_geometry_dirty(structure_ids=None if (was_sup or was_mark) else set())
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
+        else:
+            self.sequence_win.canvas.viewport().update()
+        self._update_status_indicators()
         self.statusBar().showMessage("Navigate mode")
 
     def _trigger_color_mode_popup(self) -> None:
         self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_mark = self.project.mode == InteractionMode.MARK
+        was_fig = self.project.mode == InteractionMode.FIGURE
         self.project.mode = InteractionMode.COLOR
         self.project.superpose.reset()
-        self.canvas.mark_geometry_dirty(structure_ids=None if was_sup else set())
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        self.canvas.mark_geometry_dirty(structure_ids=None if (was_sup or was_mark) else set())
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
+        self._update_status_indicators()
         popup = ColorMatrixPopup(selection_count=len(self.project.selected_residues), parent=self)
         popup.colorSelected.connect(self._on_popup_color_chosen)
         popup.cancelled.connect(self._exit_to_navigate)
@@ -412,26 +582,102 @@ class MainWindow(QMainWindow):
             )
 
     def _on_toolbar_color_btn(self, col: RGB | None) -> None:
+        was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_mark = self.project.mode == InteractionMode.MARK
+        was_fig = self.project.mode == InteractionMode.FIGURE
         self.project.mode = InteractionMode.COLOR
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        if was_sup or was_mark:
+            self.canvas.mark_geometry_dirty(structure_ids=None)
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
         self._set_active_color(col)
-        if (QApplication.keyboardModifiers() & Qt.ShiftModifier) and self.project.selected_residues:
-            self.project.execute(
-                ColorResiduesCommand(list(self.project.selected_residues), col, "Color selected residues"),
-                topic="color",
+        mods = QApplication.keyboardModifiers()
+        if (mods & Qt.ShiftModifier) and self.project.selected_residues:
+            self.control_panel.color_selection(col, prompt=False)
+        elif mods & Qt.ControlModifier:
+            sid = self.project.active_structure_id or (
+                self.project.structures[0].id if self.project.structures else None
+            )
+            if sid:
+                self.control_panel.color_structure(sid, col, prompt=False)
+
+    def _color_scheme_note(self) -> str:
+        if self.project.preferences.color_scheme == "secondary_structure":
+            return " (note: switch 'User Color' on toolbar to view custom colors)"
+        return ""
+
+    def color_selected_residues_dialog(self) -> None:
+        if not self.project.selected_residues:
+            self.statusBar().showMessage("No residues selected — mark or lasso residues first", 4000)
+            return
+        if self.control_panel.color_selection(prompt=True):
+            self.statusBar().showMessage(
+                f"Colored {len(self.project.selected_residues)} selected residue(s){self._color_scheme_note()}",
+                4000,
+            )
+
+    def reset_selected_residues_color(self) -> None:
+        if not self.project.selected_residues:
+            self.statusBar().showMessage("No residues selected to reset", 3000)
+            return
+        n = len(self.project.selected_residues)
+        if self.control_panel.color_selection(None, prompt=False):
+            self.statusBar().showMessage(
+                f"Reset {n} selected residue(s) to Element colors{self._color_scheme_note()}",
+                4000,
+            )
+
+    def color_active_structure_dialog(self) -> None:
+        sid = self.project.active_structure_id or (
+            self.project.structures[0].id if self.project.structures else None
+        )
+        if not sid:
+            self.statusBar().showMessage("No structures loaded", 3000)
+            return
+        st = self.project.structure_by_id(sid)
+        if self.control_panel.color_structure(sid, prompt=True) and st is not None:
+            self.statusBar().showMessage(
+                f"Colored whole structure '{st.name}'{self._color_scheme_note()}",
+                4000,
+            )
+
+    def reset_active_structure_color(self) -> None:
+        sid = self.project.active_structure_id or (
+            self.project.structures[0].id if self.project.structures else None
+        )
+        if not sid:
+            self.statusBar().showMessage("No structures loaded", 3000)
+            return
+        st = self.project.structure_by_id(sid)
+        if self.control_panel.color_structure(sid, None, prompt=False) and st is not None:
+            self.statusBar().showMessage(
+                f"Reset '{st.name}' to Element colors{self._color_scheme_note()}",
+                4000,
             )
 
     def _set_active_color(self, col: RGB | None) -> None:
         self.project.active_color = col
+        self.canvas.update_hud()
         self.canvas.update()
+        self._update_status_indicators()
         desc = "Element [0]" if col is None else f"RGB{col}"
         self.statusBar().showMessage(f"Color mode active: {desc}")
 
     def _trigger_display_popup(self, *, is_hide: bool) -> None:
         self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_mark = self.project.mode == InteractionMode.MARK
+        was_fig = self.project.mode == InteractionMode.FIGURE
         self.project.mode = InteractionMode.HIDE if is_hide else InteractionMode.DISPLAY
         self.project.superpose.reset()
-        self.canvas.mark_geometry_dirty(structure_ids=None if was_sup else set())
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        self.canvas.mark_geometry_dirty(structure_ids=None if (was_sup or was_mark) else set())
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
+        self._update_status_indicators()
         popup = DisplayModePopup(
             is_hide=is_hide,
             selection_count=len(self.project.selected_residues),
@@ -448,7 +694,9 @@ class MainWindow(QMainWindow):
         visible = self.project.mode == InteractionMode.DISPLAY
         verb = "Display" if visible else "Hide"
         self.statusBar().showMessage(f"{verb} mode active: {aspect} (click atom in 3D)")
+        self.canvas.update_hud()
         self.canvas.update()
+        self._update_status_indicators()
         if apply_to_sel and self.project.selected_residues:
             self.project.execute(
                 VisibilityCommand(list(self.project.selected_residues), aspect, visible, f"{verb} {aspect}"),
@@ -472,8 +720,304 @@ class MainWindow(QMainWindow):
 
     def _clear_selection(self) -> None:
         self.project.selected_residues.clear()
-        self.canvas.mark_geometry_dirty(structure_ids=set())
+        self.canvas.mark_geometry_dirty(structure_ids=None if self.project.mode == InteractionMode.MARK else set())
         self.sequence_win.canvas.viewport().update()
+        self.control_panel.refresh_selection()
+        self._update_status_indicators()
+
+    def _enter_mark_mode(self) -> None:
+        self._close_active_popup()
+        was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_fig = self.project.mode == InteractionMode.FIGURE
+        self.project.mode = InteractionMode.MARK
+        self.project.superpose.reset()
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        self.canvas.mark_geometry_dirty(structure_ids=None)
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
+        else:
+            self.sequence_win.canvas.viewport().update()
+        self.control_panel.refresh_selection()
+        self._update_status_indicators()
+        self.statusBar().showMessage(
+            "Mark [m]: drag residues in Sequence, Control Panel, or 3D (Ctrl adds); click name to set * ref"
+        )
+
+    def _enter_figure_mode(self) -> None:
+        self._close_active_popup()
+        was_sup = self.project.mode == InteractionMode.SUPERPOSE
+        was_mark = self.project.mode == InteractionMode.MARK
+        self.project.mode = InteractionMode.FIGURE
+        self.project.superpose.reset()
+        if was_sup:
+            self.canvas.invalidate_pick_cache()
+        self.canvas.mark_geometry_dirty(structure_ids=None if (was_sup or was_mark) else set())
+        self.sequence_win.show()
+        self.sequence_win.raise_()
+        self.sequence_win.canvas.sync_scrollbars()
+        self._update_status_indicators()
+        self.statusBar().showMessage("Figure [f]: click/drag squares above alignment to mark DOCX figure blocks")
+
+    def fit_by_selection(self) -> None:
+        """Superpose marked mobile structures onto the (*) reference using marked residues (Kabsch RMSD)."""
+        if not self.project.selected_residues:
+            self.statusBar().showMessage("No residues marked — enter Mark mode [m] and select residues first", 4000)
+            return
+
+        # Group marked protein residues (with CA) by structure
+        marked_by_sid: dict[str, list[int]] = {}
+        for st in self.project.structures:
+            sel_set = {
+                r_idx
+                for sid, r_idx in self.project.selected_residues
+                if sid == st.id
+                and 0 <= r_idx < len(st.residues)
+                and st.residues[r_idx].is_protein
+                and st.residues[r_idx].ca_atom_index is not None
+            }
+            if len(sel_set) >= 3:
+                marked_by_sid[st.id] = [r_idx for r_idx in st.protein_residue_indices if r_idx in sel_set]
+
+        if len(marked_by_sid) < 2:
+            self.statusBar().showMessage("Mark at least 3 residues on >= 2 structures to Fit by Selection", 4000)
+            return
+
+        ref_id = self.project.active_structure_id
+        if ref_id not in marked_by_sid:
+            if len(marked_by_sid) == 2:
+                ref_id = next(iter(marked_by_sid))
+            else:
+                self.statusBar().showMessage("Click a reference (*) structure with marked residues first", 4000)
+                return
+
+        ref_st = self.project.structure_by_id(ref_id)
+        if ref_st is None:
+            return
+        ref_world = ref_st.world_coords()
+        ref_marked_set = set(marked_by_sid[ref_id])
+
+        aln = self.project.alignment
+        ref_row_idx = aln.row_index_by_id(ref_id)
+        ref_cells = aln.rows[ref_row_idx].cells if ref_row_idx is not None else []
+
+        transforms: list[tuple[str, np.ndarray, np.ndarray]] = []
+        rmsds: list[float] = []
+        skipped: list[str] = []
+
+        for st in self.project.structures:
+            if st.id == ref_id or st.id not in marked_by_sid:
+                continue
+            mob_marked = marked_by_sid[st.id]
+            mob_marked_set = set(mob_marked)
+            mob_world = st.world_coords()
+
+            # 1) Try co-aligned marked columns first
+            mob_pts_list: list[np.ndarray] = []
+            ref_pts_list: list[np.ndarray] = []
+            mob_row_idx = aln.row_index_by_id(st.id)
+            if ref_row_idx is not None and mob_row_idx is not None:
+                mob_cells = aln.rows[mob_row_idx].cells
+                n_c = min(len(ref_cells), len(mob_cells))
+                for c in range(n_c):
+                    r_pos = ref_cells[c]
+                    m_pos = mob_cells[c]
+                    if r_pos is None or m_pos is None:
+                        continue
+                    r_ridx = ref_st.protein_residue_indices[r_pos]
+                    m_ridx = st.protein_residue_indices[m_pos]
+                    if r_ridx in ref_marked_set and m_ridx in mob_marked_set:
+                        ref_ca = ref_st.residues[r_ridx].ca_atom_index
+                        mob_ca = st.residues[m_ridx].ca_atom_index
+                        if ref_ca is not None and mob_ca is not None:
+                            ref_pts_list.append(ref_world[ref_ca])
+                            mob_pts_list.append(mob_world[mob_ca])
+
+            # 2) Fallback: sequential 1-to-1 pairing when counts match
+            if len(mob_pts_list) < 3 and len(mob_marked) == len(marked_by_sid[ref_id]):
+                ref_pts_list = [ref_world[ref_st.residues[r_i].ca_atom_index] for r_i in marked_by_sid[ref_id]]
+                mob_pts_list = [mob_world[st.residues[r_i].ca_atom_index] for r_i in mob_marked]
+
+            if len(mob_pts_list) < 3:
+                skipped.append(st.name)
+                continue
+
+            res = kabsch_superpose(np.vstack(mob_pts_list), np.vstack(ref_pts_list))
+            old_tf = st.transform.copy()
+            st.apply_rigid_transform(res.rotation, res.translation)
+            new_tf = st.transform.copy()
+            st.transform = old_tf
+            transforms.append((st.id, old_tf, new_tf))
+            rmsds.append(res.rmsd)
+
+        if not transforms:
+            msg = (
+                f"Cannot pair marked residues ({', '.join(skipped)}): align marked columns or select equal counts"
+                if skipped
+                else "No pairable marked residues found"
+            )
+            self.statusBar().showMessage(msg, 5000)
+            return
+
+        self.project.execute(BatchSuperposeCommand(transforms, "Fit by selection"), topic="transform")
+        avg_rmsd = sum(rmsds) / len(rmsds)
+        extra = f" (skipped: {', '.join(skipped)})" if skipped else ""
+        self.statusBar().showMessage(
+            f"Fit by Selection: fitted {len(transforms)} structure(s) onto {ref_st.name} "
+            f"(avg RMSD: {avg_rmsd:.3f} Å){extra}",
+            6000,
+        )
+
+    def delete_selected_residues(self) -> None:
+        if not self.project.selected_residues:
+            self.statusBar().showMessage("No residues selected to delete", 3000)
+            return
+        cmd = DeleteResiduesCommand(list(self.project.selected_residues), "Delete selected residues")
+        self.project.execute(cmd, topic="all")
+        extra = (
+            f" (removed structure: {', '.join(cmd.removed_structure_names)})"
+            if cmd.removed_structure_names
+            else ""
+        )
+        self.statusBar().showMessage(
+            f"Deleted {cmd.deleted_residue_count} residue(s){extra} — Ctrl+Z to undo",
+            5000,
+        )
+
+    def remove_active_structure(self) -> None:
+        sid = self.project.active_structure_id or (
+            self.project.structures[0].id if self.project.structures else None
+        )
+        if not sid:
+            return
+        st = self.project.structure_by_id(sid)
+        name = st.name if st is not None else sid
+        self.project.execute(RemoveStructureCommand(sid, f"Remove {name}"), topic="all")
+        self.statusBar().showMessage(f"Removed structure '{name}' — Ctrl+Z to undo", 4000)
+
+    def _set_secondary_structure_coloring(self, enabled: bool) -> None:
+        scheme = "secondary_structure" if enabled else "user"
+        if self.project.preferences.color_scheme == scheme:
+            self._sync_view_controls()
+            return
+        self.project.preferences.color_scheme = scheme
+        self._sync_view_controls()
+        self.canvas.mark_geometry_dirty(structure_ids=None)
+        self.sequence_win.canvas.viewport().update()
+        self.statusBar().showMessage(
+            "Coloring mode: Secondary Structure" if enabled else "Coloring mode: User Coloring",
+            3000,
+        )
+
+    def _set_orthographic_projection(self, enabled: bool) -> None:
+        self.project.preferences.orthographic = bool(enabled)
+        if self.canvas.camera.orthographic == enabled:
+            self._sync_view_controls()
+            return
+        self.canvas.camera.orthographic = bool(enabled)
+        self._sync_view_controls()
+        self._update_status_indicators()
+        self.canvas.update()
+        self.statusBar().showMessage(
+            "Projection: Orthographic" if enabled else "Projection: Perspective",
+            3000,
+        )
+
+    def _sync_view_controls(self) -> None:
+        ss_on = self.project.preferences.color_scheme == "secondary_structure"
+        ortho_on = bool(self.canvas.camera.orthographic)
+        for w, checked in (
+            (self.act_ss_color, ss_on),
+            (self.btn_ss_color, ss_on),
+            (self.act_ortho, ortho_on),
+        ):
+            w.blockSignals(True)
+            w.setChecked(checked)
+            w.blockSignals(False)
+        self.btn_ss_color.setText("User Color" if ss_on else "SS Color")
+
+    def _on_hover_info_changed(self, text: str) -> None:
+        self._lbl_hover_info.setText(text if text else "Hover: —")
+
+    def _update_status_indicators(self) -> None:
+        mode = self.project.mode
+        mode_colors = {
+            InteractionMode.NAVIGATE: "#15803d",
+            InteractionMode.COLOR: "#1d4ed8",
+            InteractionMode.DISPLAY: "#0f766e",
+            InteractionMode.HIDE: "#7e22ce",
+            InteractionMode.SUPERPOSE: "#c2410c",
+            InteractionMode.MARK: "#0e7490",
+            InteractionMode.FIGURE: "#be185d",
+        }
+        if mode == InteractionMode.NAVIGATE:
+            n_sel = len(self.project.selected_residues)
+            m_txt = f"Mode: NAVIGATE{f' (Sel: {n_sel})' if n_sel else ''}"
+        elif mode == InteractionMode.COLOR:
+            col_desc = "Elem" if self.project.active_color is None else f"RGB{self.project.active_color}"
+            m_txt = f"Mode: COLOR [{col_desc}]"
+        elif mode == InteractionMode.DISPLAY:
+            m_txt = f"Mode: DISPLAY [{self.project.active_display_aspect}]"
+        elif mode == InteractionMode.HIDE:
+            m_txt = f"Mode: HIDE [{self.project.active_display_aspect}]"
+        elif mode == InteractionMode.SUPERPOSE:
+            m_txt = "Mode: SUPERPOSE [s]"
+        elif mode == InteractionMode.MARK:
+            m_txt = f"Mode: MARK [m] ({len(self.project.selected_residues)} sel)"
+        elif mode == InteractionMode.FIGURE:
+            m_txt = f"Mode: FIGURE [f] ({len(self.project.alignment.figure_blocks())} blocks)"
+        else:
+            m_txt = f"Mode: {mode.name}"
+        m_col = mode_colors.get(mode, "#1d4ed8")
+        self._lbl_mode_info.setStyleSheet(f"color: {m_col}; font-weight: bold; padding: 0 8px;")
+        self._lbl_mode_info.setText(m_txt)
+
+        cam = self.canvas.camera
+        proj_tag = "Ortho" if cam.orthographic else "Persp"
+        off_str = f" ({cam.slab_offset:+.1f}Å)" if abs(cam.slab_offset) > 0.05 else ""
+        self._lbl_cam_info.setText(f"{proj_tag} | Slab ±{cam.slab_half:.1f}Å{off_str}")
+
+    def _show_about_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"About Prometeus {__version__}")
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        banner = load_clean_splash_pixmap(target_width=540, include_footer_strip=False)
+        if not banner.isNull():
+            lbl_img = QLabel(dlg)
+            lbl_img.setPixmap(banner)
+            lbl_img.setAlignment(Qt.AlignCenter)
+            lbl_img.setStyleSheet("border: 1px solid #30363d; border-radius: 4px;")
+            layout.addWidget(lbl_img)
+
+        lbl_info = QLabel(
+            f"<b>Prometeus {__version__}</b><br>"
+            "3D Protein Structure Alignment &amp; Visualization<br><br>"
+            "Created by Kamil Steczkiewicz<br>"
+            "Institute of Biochemistry and Biophysics, Polish Academy of Sciences<br><br>"
+            "<b>Controls:</b><br>"
+            "• RMB drag: Rotate | MMB drag: Pan | MMB click: Pivot<br>"
+            "• LMB + RMB drag (or Shift+Wheel): Zoom<br>"
+            "• Wheel: Depth Cue thickness | Ctrl+Wheel: Shift Depth Cue<br>"
+            "• LMB lasso + Del: Delete selected residues<br>"
+            "• Keys: c (Color), d (Display), h (Hide), s (Superpose), m (Mark), f (Figure), Esc (Navigate)",
+            dlg,
+        )
+        lbl_info.setWordWrap(True)
+        lbl_info.setTextFormat(Qt.RichText)
+        layout.addWidget(lbl_info)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_ok = QPushButton("OK", dlg)
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_ok)
+        layout.addLayout(btn_row)
+
+        dlg.exec()
 
     # ------------------------------------------------------------------
     # Superposition ('s' and 's -> a')
@@ -483,9 +1027,14 @@ class MainWindow(QMainWindow):
         if len(self.project.structures) < 2:
             self.statusBar().showMessage("Load at least 2 structures to superpose", 4000)
             return
+        was_fig = self.project.mode == InteractionMode.FIGURE
         self.project.mode = InteractionMode.SUPERPOSE
         self.project.superpose.reset()
+        self.canvas.invalidate_pick_cache()
         self.canvas.mark_geometry_dirty()
+        if was_fig:
+            self.sequence_win.canvas.sync_scrollbars()
+        self._update_status_indicators()
         self.statusBar().showMessage("Superpose [s]: click structure 1 (Green), then structure 2 (Orange)")
 
     def _arm_auto_tmalign(self) -> None:
@@ -497,6 +1046,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("First click structure 1 (Green) and structure 2 (Orange), then press 'a'", 4000)
             return
         sup.awaiting_auto_click = True
+        self.canvas.update_hud()
         self.canvas.update()
         self.statusBar().showMessage("Click either Green or Orange structure to align it onto the other via TM-align")
 
@@ -516,10 +1066,11 @@ class MainWindow(QMainWindow):
                 return
             sup.struct2_id = sid
             st = self.project.structure_by_id(sid)
+            self.canvas.invalidate_pick_cache()
             self.canvas.mark_geometry_dirty()
             self.sequence_win.canvas.viewport().update()
             self.statusBar().showMessage(
-                f"Structure 2 (Orange): {st.name if st else sid} — press 'a'+click for TM-align, or click atom pairs"
+                f"Structure 2 (Orange): {st.name if st else sid} — isolating pair; press 'a'+click for TM-align, or click atom pairs"
             )
             return
 
@@ -612,10 +1163,11 @@ class MainWindow(QMainWindow):
                 return
             sup.struct2_id = sid
             st = self.project.structure_by_id(sid)
+            self.canvas.invalidate_pick_cache()
             self.canvas.mark_geometry_dirty()
             self.sequence_win.canvas.viewport().update()
             self.statusBar().showMessage(
-                f"Structure 2 (Orange): {st.name if st else sid} — press 'a'+click for TM-align, or click atom pairs in 3D"
+                f"Structure 2 (Orange): {st.name if st else sid} — isolating pair; press 'a'+click for TM-align, or click atom pairs in 3D"
             )
             return
 
@@ -730,8 +1282,8 @@ class MainWindow(QMainWindow):
                 inc_wat = dlg.include_waters
 
             try:
-                loaded = load_structures_from_file(
-                    p,
+                loaded = load_structures_from_inspection(
+                    insp,
                     selected_chains=selected_chains,
                     combine_chains=combine,
                     include_ligands=inc_lig,
@@ -773,13 +1325,24 @@ class MainWindow(QMainWindow):
         if path:
             self._load_project_file(Path(path))
 
-    def _load_project_file(self, path: Path) -> None:
-        try:
-            loaded_proj = load_project(path)
-        except Exception as exc:
-            QMessageBox.warning(self, "Failed to Load Project", str(exc))
-            return
+    def new_project(self) -> None:
+        self._close_active_popup()
+        self.project.structures.clear()
+        self.project.alignment = type(self.project.alignment)()
+        self.project.selected_residues.clear()
+        self.project.undo_stack.clear()
+        self.project.superpose.reset()
+        self.project.active_structure_id = None
+        self.project.mode = InteractionMode.NAVIGATE
+        self.current_project_path = None
+        self.tm_banner.setVisible(False)
+        self.setWindowTitle(f"Prometeus {__version__} — 3D Structural Alignment")
+        self.canvas.fit_view()
+        self._refresh_all("all")
+        self._dirty_since_autosave = False
+        self.statusBar().showMessage("Started new empty project", 3000)
 
+    def _replace_project_state(self, loaded_proj: ProjectState, window_subtitle: str, proj_path: Path | None) -> None:
         self.project.structures = loaded_proj.structures
         self.project.alignment = loaded_proj.alignment
         self.project.preferences = loaded_proj.preferences
@@ -791,12 +1354,95 @@ class MainWindow(QMainWindow):
         if loaded_proj.camera_state:
             self.canvas.camera.from_dict(loaded_proj.camera_state)
         else:
+            self.canvas.camera.orthographic = bool(self.project.preferences.orthographic)
             self.canvas.fit_view()
-        self.current_project_path = path
-        self.setWindowTitle(f"Prometeus {__version__} — {path.name}")
+        self.current_project_path = proj_path
+        self.setWindowTitle(f"Prometeus {__version__} — {window_subtitle}")
         self._sync_autosave_timer()
+        self._sync_view_controls()
+        self._update_status_indicators()
         self._refresh_all("all")
-        self._dirty_since_autosave = False
+        self._dirty_since_autosave = proj_path is None
+
+    def _load_project_file(self, path: Path) -> None:
+        try:
+            loaded_proj = load_project(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Failed to Load Project", str(exc))
+            return
+        self._replace_project_state(loaded_proj, path.name, path)
+
+    def import_spdbv_dialog(self) -> None:
+        if self.project.structures:
+            QMessageBox.information(
+                self,
+                "Import SPDBV Project",
+                "SPDBV project import is only allowed into an empty project. Use File -> New Project first.",
+            )
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Swiss-PdbViewer (SPDBV) Project",
+            "",
+            "PDB / SPDBV Files (*.pdb *.ent);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            imported = import_spdbv_project(Path(path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Import SPDBV Project Failed", str(exc))
+            return
+        self._replace_project_state(imported, f"{Path(path).name} (SPDBV)", None)
+        self.statusBar().showMessage(f"Imported SPDBV project ({len(imported.structures)} layers)", 5000)
+
+    def load_full_length_sequences_dialog(self) -> None:
+        if not self.project.structures:
+            QMessageBox.information(self, "Full-Length Sequences", "Load structure(s) before attaching full-length FASTA sequences.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Full-Length Protein Sequences (FASTA)",
+            "",
+            "FASTA Files (*.fasta *.fa *.faa *.aln *.txt);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            records = parse_fasta_file(Path(path))
+        except Exception as exc:
+            QMessageBox.warning(self, "Failed to Read FASTA", str(exc))
+            return
+        if not records:
+            QMessageBox.warning(self, "Full-Length Sequences", "No FASTA sequences found in the selected file.")
+            return
+
+        report = match_full_length_sequences(self.project.structures, records)
+        self.sequence_win.canvas.viewport().update()
+        self._dirty_since_autosave = True
+
+        lines: list[str] = []
+        if report.matched:
+            lines.append(f"Matched {len(report.matched)} sequence(s):")
+            for st_name, fid, fl_len, ident, cov, span in report.matched:
+                lines.append(
+                    f"  • {st_name} ← {fid} ({fl_len} aa, mapped {span[0]}..{span[1]}, "
+                    f"id={ident * 100:.1f}%, cov={cov * 100:.1f}%)"
+                )
+        else:
+            lines.append("No structures matched any sequence in the FASTA file.")
+        if report.unmatched_fasta:
+            lines.append("\nUnmatched FASTA sequences (no matching structure in project):")
+            lines.extend(f"  • {hdr}" for hdr in report.unmatched_fasta)
+        if report.unmatched_structures:
+            lines.append("\nStructures without a matched full-length sequence:")
+            lines.extend(f"  • {name}" for name in report.unmatched_structures)
+
+        QMessageBox.information(self, "Full-Length Sequence Matching", "\n".join(lines))
+        self.statusBar().showMessage(
+            f"Full-length matched: {len(report.matched)} | Unmatched FASTA: {len(report.unmatched_fasta)}",
+            6000,
+        )
 
     def save_project_quick(self) -> None:
         if self.current_project_path is None:
@@ -861,6 +1507,32 @@ class MainWindow(QMainWindow):
         Path(path).write_text(fasta_text, encoding="utf-8")
         self.statusBar().showMessage(f"Exported FASTA alignment to {path}", 4000)
 
+    def export_docx_dialog(self) -> None:
+        if not self.project.structures:
+            QMessageBox.information(self, "Export DOCX Figure", "No structures loaded to export.")
+            return
+        dlg = ExportDocxDialog(self.project, self)
+        if dlg.exec() != ExportDocxDialog.Accepted:
+            return
+        opts = dlg.options()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Alignment Figure (DOCX)",
+            "alignment_figure.docx",
+            "Word Document (*.docx)",
+        )
+        if not path:
+            return
+        out = Path(path)
+        if out.suffix.lower() != ".docx":
+            out = out.with_suffix(".docx")
+        try:
+            export_alignment_docx(self.project, out, opts)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export DOCX Failed", str(exc))
+            return
+        self.statusBar().showMessage(f"Exported publication alignment figure to {out}", 5000)
+
     def export_structures_pdb_dialog(self) -> None:
         if not self.project.structures:
             QMessageBox.information(self, "Export PDB", "No structures loaded to export.")
@@ -879,7 +1551,12 @@ class MainWindow(QMainWindow):
         dlg = PreferencesDialog(self.project.preferences, self)
         if dlg.exec() == PreferencesDialog.Accepted:
             dlg.apply_to(self.project.preferences)
+            self.canvas.camera.orthographic = bool(self.project.preferences.orthographic)
             self._sync_autosave_timer()
+            self._sync_view_controls()
+            self._update_status_indicators()
+            self.canvas.mark_geometry_dirty(structure_ids=None)
+            self.sequence_win.canvas.viewport().update()
             self.statusBar().showMessage("Preferences updated", 3000)
 
     # ------------------------------------------------------------------
@@ -901,8 +1578,10 @@ class MainWindow(QMainWindow):
 
         self.act_undo.setEnabled(self.project.undo_stack.can_undo)
         self.act_redo.setEnabled(self.project.undo_stack.can_redo)
+        self.act_import_spdbv.setEnabled(len(self.project.structures) == 0)
         if topic in ("all", "color", "display", "transform", "alignment"):
             self._dirty_since_autosave = True
+        self._update_status_indicators()
 
         if topic == "color":
             self.canvas.mark_geometry_dirty(structure_ids=dirty_ids)
@@ -911,10 +1590,14 @@ class MainWindow(QMainWindow):
             return
 
         if topic == "selection":
-            self.canvas.mark_geometry_dirty(structure_ids=set())
+            self.canvas.mark_geometry_dirty(
+                structure_ids=None if self.project.mode == InteractionMode.MARK else set()
+            )
             self.sequence_win.canvas.viewport().update()
             if self.control_panel._rendered_active_id != self.project.active_structure_id:
                 self.control_panel.refresh()
+            else:
+                self.control_panel.refresh_selection()
             return
 
         if topic == "alignment":

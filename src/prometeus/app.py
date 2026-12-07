@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
+import time
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
@@ -38,22 +40,38 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("Prometeus")
     app.setApplicationVersion(__version__)
 
-    from prometeus.ui.main_window import MainWindow
-
-    win = MainWindow()
-    win.show()
-    win.show_satellite_windows()
-
-    if args.files:
-        win.load_paths([Path(f) for f in args.files])
+    from prometeus.ui.splash import PrometeusSplashScreen, load_clean_splash_pixmap, splash_image_path
 
     if args.smoke_test:
+        from prometeus.ui.main_window import MainWindow
+
+        win = MainWindow()
+        win.show()
+        win.show_satellite_windows()
+
+        if args.files:
+            win.load_paths([Path(f) for f in args.files])
+
         app.processEvents()
         try:
             import math
+            import docx
             import gemmi
             import numpy as np
             import tmtools
+
+            assert splash_image_path().is_file()
+            assert not load_clean_splash_pixmap().isNull()
+            _sp = PrometeusSplashScreen()
+            _sp.set_progress(1.0, "Smoke test")
+            _sp.close()
+
+            _doc = docx.Document()
+            assert _doc is not None
+
+            if win.canvas.ctx is not None:
+                assert win.canvas.prog is not None
+                assert win.canvas._lasso_prog is not None
 
             pdb_sample = (
                 "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
@@ -75,5 +93,31 @@ def main(argv: list[str] | None = None) -> int:
         win.close()
         app.processEvents()
         return 0
+
+    t0 = time.monotonic()
+    splash = PrometeusSplashScreen()
+    splash.show()
+    splash.set_progress(0.15, "Loading OpenGL context & shaders...")
+
+    from prometeus.ui.main_window import MainWindow
+
+    splash.set_progress(0.50, "Initializing 3D viewer & alignment engine...")
+    win = MainWindow()
+    win._startup_splash = splash  # keep alive until finish timer fires
+
+    splash.set_progress(0.80, "Preparing workspace windows...")
+    if args.files:
+        splash.set_progress(0.92, "Loading input files...")
+        win.load_paths([Path(f) for f in args.files])
+
+    win.show()
+    win.show_satellite_windows()
+    splash.set_progress(1.0, "Ready.")
+
+    remaining_ms = max(0, int((1.2 - (time.monotonic() - t0)) * 1000))
+    if remaining_ms > 0:
+        QTimer.singleShot(remaining_ms, lambda: splash.finish(win))
+    else:
+        splash.finish(win)
 
     return app.exec()

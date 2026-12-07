@@ -207,6 +207,36 @@ class SuperposeCommand(Command):
         project.dirty_structure_ids = {self.mobile_id}
 
 
+class BatchSuperposeCommand(Command):
+    """Apply rigid 3D transformations to one or more mobile structures in one undoable step."""
+
+    def __init__(
+        self,
+        transforms: list[tuple[str, np.ndarray, np.ndarray]],
+        description: str = "Fit by selection",
+    ) -> None:
+        self.description = description
+        self.transforms = [(sid, old_tf.copy(), new_tf.copy()) for sid, old_tf, new_tf in transforms]
+
+    def redo(self, project: ProjectState) -> None:
+        dirty: set[str] = set()
+        for sid, _old_tf, new_tf in self.transforms:
+            st = project.structure_by_id(sid)
+            if st is not None:
+                st.transform = new_tf.copy()
+                dirty.add(sid)
+        project.dirty_structure_ids = dirty
+
+    def undo(self, project: ProjectState) -> None:
+        dirty: set[str] = set()
+        for sid, old_tf, _new_tf in self.transforms:
+            st = project.structure_by_id(sid)
+            if st is not None:
+                st.transform = old_tf.copy()
+                dirty.add(sid)
+        project.dirty_structure_ids = dirty
+
+
 class AddStructuresCommand(Command):
     """Add newly loaded structures (and optional alignment state) to the project."""
 
@@ -308,3 +338,114 @@ class StructureVisibilityCommand(Command):
         if st is not None and self._old_visible is not None:
             st.visible = self._old_visible
         project.dirty_structure_ids = {self.structure_id}
+
+
+class BatchStructureVisibilityCommand(Command):
+    """Set global visibility across multiple structures in a single undoable step."""
+
+    def __init__(self, visibility_map: dict[str, bool], description: str = "Change structure visibility") -> None:
+        self.description = description
+        self.visibility_map = dict(visibility_map)
+        self._old_visibility: dict[str, bool] = {}
+
+    def redo(self, project: ProjectState) -> None:
+        if not self._old_visibility:
+            for sid in self.visibility_map:
+                st = project.structure_by_id(sid)
+                if st is not None:
+                    self._old_visibility[sid] = st.visible
+        for sid, vis in self.visibility_map.items():
+            st = project.structure_by_id(sid)
+            if st is not None:
+                st.visible = vis
+        project.dirty_structure_ids = None
+
+    def undo(self, project: ProjectState) -> None:
+        for sid, vis in self._old_visibility.items():
+            st = project.structure_by_id(sid)
+            if st is not None:
+                st.visible = vis
+        project.dirty_structure_ids = None
+
+
+class DeleteResiduesCommand(Command):
+    """Permanently delete selected residues (or whole structures if empty) from the project."""
+
+    def __init__(self, targets: list[tuple[str, int]], description: str = "Delete selected residues") -> None:
+        self.description = description
+        self.targets = list(targets)
+        self.deleted_residue_count: int = 0
+        self.removed_structure_names: list[str] = []
+        self._before_structures: list[ProteinStructure] | None = None
+        self._before_align: list[tuple[str, list[int | None]]] | None = None
+        self._before_selected: set[tuple[str, int]] | None = None
+        self._before_active_id: str | None = None
+
+    def redo(self, project: ProjectState) -> None:
+        from prometeus.core.io.structure_io import prune_structure_residues
+
+        if self._before_structures is None:
+            self._before_structures = list(project.structures)
+            self._before_align = project.alignment.to_snapshot()
+            self._before_selected = set(project.selected_residues)
+            self._before_active_id = project.active_structure_id
+        else:
+            project.alignment.restore_snapshot(self._before_align)
+
+        by_struct: dict[str, set[int]] = {}
+        for sid, r_idx in self.targets:
+            by_struct.setdefault(sid, set()).add(r_idx)
+
+        self.deleted_residue_count = 0
+        self.removed_structure_names = []
+        new_structures: list[ProteinStructure] = []
+
+        for st in list(self._before_structures):
+            del_set = by_struct.get(st.id)
+            if not del_set:
+                new_structures.append(st)
+                continue
+
+            valid_del = {r_idx for r_idx in del_set if 0 <= r_idx < len(st.residues)}
+            self.deleted_residue_count += len(valid_del)
+            pruned = prune_structure_residues(st, valid_del)
+            if pruned is None:
+                self.removed_structure_names.append(st.name)
+                project.alignment.remove_structure(st.id)
+                continue
+
+            new_structures.append(pruned)
+            # Remap protein residue alignment indices: deleted -> None (gap), surviving -> 0..new_M-1
+            old_pos_to_new_pos: dict[int, int | None] = {}
+            new_pos = 0
+            for old_pos, old_r_idx in enumerate(st.protein_residue_indices):
+                if old_r_idx in valid_del:
+                    old_pos_to_new_pos[old_pos] = None
+                else:
+                    old_pos_to_new_pos[old_pos] = new_pos
+                    new_pos += 1
+
+            row_idx = project.alignment.row_index_by_id(st.id)
+            if row_idx is not None:
+                row = project.alignment.rows[row_idx]
+                row.cells = [None if cell is None else old_pos_to_new_pos.get(cell, None) for cell in row.cells]
+
+        project.structures = new_structures
+        if self.removed_structure_names or self.deleted_residue_count > 0:
+            project.alignment.trim_common_edges()
+        project.selected_residues.clear()
+        if project.superpose.struct1_id in by_struct or project.superpose.struct2_id in by_struct:
+            project.superpose.reset()
+        project.ensure_active_structure()
+        project.dirty_structure_ids = None
+
+    def undo(self, project: ProjectState) -> None:
+        if self._before_structures is not None:
+            project.structures = list(self._before_structures)
+        if self._before_align is not None:
+            project.alignment.restore_snapshot(self._before_align)
+        if self._before_selected is not None:
+            project.selected_residues = set(self._before_selected)
+        project.active_structure_id = self._before_active_id
+        project.ensure_active_structure()
+        project.dirty_structure_ids = None

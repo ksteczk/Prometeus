@@ -1,0 +1,276 @@
+"""Tests for v0.1.5 features: defaults/UI polish, Mark ('m') + Fit by Selection, Full-Length SW, Figure ('f') DOCX, SPDBV import."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from docx import Document
+from docx.enum.text import WD_COLOR_INDEX
+import numpy as np
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication
+
+from prometeus.core.commands import AddStructuresCommand
+from prometeus.core.constants import MARK_COLOR_TEAL
+from prometeus.core.full_length import match_full_length_sequences, parse_fasta_file, smith_waterman_align
+from prometeus.core.io.docx_export import DocxExportOptions, export_alignment_docx
+from prometeus.core.io.project_io import load_project, save_project
+from prometeus.core.io.spdbv_io import import_spdbv_project
+from prometeus.core.io.structure_io import load_structures_from_bytes, load_structures_from_file
+from prometeus.core.project import InteractionMode, Preferences, ProjectState
+from prometeus.render.geometry import build_scene_line_vertices
+from prometeus.ui.main_window import MainWindow
+
+
+def test_v015_defaults_statusbar_and_ss_user_button(sample_pdb_file: Path) -> None:
+    prefs = Preferences()
+    assert prefs.line_width == 2.0
+    assert prefs.orthographic is True
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        assert win.canvas.camera.orthographic is True
+        # Line width / Ortho / AA widgets removed from top toolbar
+        assert not hasattr(win, "btn_ortho")
+        assert not hasattr(win, "spin_line_width")
+        assert not hasattr(win, "btn_aa")
+
+        # Status bar labels use crisp black text
+        assert "#111111" in win._lbl_hover_info.styleSheet()
+        assert "#111111" in win._lbl_cam_info.styleSheet()
+        assert "#111111" in win._lbl_version.styleSheet()
+
+        # SS Color <-> User Color button label toggles cleanly
+        assert win.btn_ss_color.text() == "SS Color"
+        win.btn_ss_color.click()
+        assert proj.preferences.color_scheme == "secondary_structure"
+        assert win.btn_ss_color.text() == "User Color"
+        win.btn_ss_color.click()
+        assert proj.preferences.color_scheme == "user"
+        assert win.btn_ss_color.text() == "SS Color"
+
+        # SPDBV import disabled once a structure is loaded
+        assert win.act_import_spdbv.isEnabled() is True
+        st = load_structures_from_file(sample_pdb_file, selected_chains=["A"], include_ligands=False)[0]
+        proj.execute(AddStructuresCommand([st]), topic="all")
+        assert win.act_import_spdbv.isEnabled() is False
+        win.new_project()
+        assert len(proj.structures) == 0
+        assert win.act_import_spdbv.isEnabled() is True
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_mark_mode_sync_teal_blue_and_fit_by_selection(tmp_path: Path) -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    p1 = tmp_path / "ref.pdb"
+    p2 = tmp_path / "mob.pdb"
+    p1.write_text(build_synthetic_pdb_text(num_res_chain_a=10, include_ligand=False, include_water=False), encoding="utf-8")
+
+    # Mobile rotated + translated
+    ang = 0.6
+    rot = np.array([[np.cos(ang), -np.sin(ang), 0.0], [np.sin(ang), np.cos(ang), 0.0], [0.0, 0.0, 1.0]])
+    p2.write_text(
+        build_synthetic_pdb_text(
+            num_res_chain_a=10,
+            include_ligand=False,
+            include_water=False,
+            rot=rot,
+            trans=np.array([15.0, -8.0, 4.0]),
+        ),
+        encoding="utf-8",
+    )
+
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        s1 = load_structures_from_file(p1, include_ligands=False)[0]
+        s2 = load_structures_from_file(p2, include_ligands=False)[0]
+        proj.execute(AddStructuresCommand([s1, s2]), topic="all")
+
+        # Enter Mark mode via 'm' shortcut
+        ev_m = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_M, Qt.NoModifier, "m")
+        assert win._handle_global_key(ev_m) is True
+        assert proj.mode == InteractionMode.MARK
+
+        # Click second sequence name in SequenceCanvasWidget -> sets * active reference to s2
+        sc = win.sequence_win.canvas
+        sc.resize(800, 320)
+        m = sc._compute_metrics()
+        pos_name2 = QPointF(20.0, 8 + 1.5 * m.line_h)
+        sc.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_name2, pos_name2, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        assert proj.active_structure_id == s2.id
+
+        # Drag rectangular block across both sequences cols 1..4 in Sequence Window
+        p_start = QPointF(m.seq_x0 + 1.5 * m.char_w, 8 + 0.5 * m.line_h)
+        p_end = QPointF(m.seq_x0 + 4.5 * m.char_w, 8 + 1.5 * m.line_h)
+        sc.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p_start, p_start, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        sc.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p_end, p_end, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        sc.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p_end, p_end, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        assert len(proj.selected_residues) == 8
+
+        # Ctrl-additive mark in Control Panel (col 2, row 6..7) turns Group background blue and renders TEAL in 3D
+        win.control_panel._mark_base_selection = set(proj.selected_residues)
+        win.control_panel._apply_res_mark_range(6, 7)
+        assert (s2.id, 6) in proj.selected_residues
+        assert (s2.id, 7) in proj.selected_residues
+        grp_item = win.control_panel.res_table.item(6, 2)
+        assert grp_item is not None and grp_item.background().color() == QColor(37, 99, 235)
+
+        verts = build_scene_line_vertices(proj)
+        teal_f = np.array([c / 255.0 for c in MARK_COLOR_TEAL], dtype=np.float32)
+        assert np.any(np.all(np.isclose(verts[:, 3:6], teal_f, atol=1e-4), axis=1))
+
+        # Fit by Selection aligns s1 onto active ref s2 via marked residues (and supports undo!)
+        proj.selected_residues = {(s1.id, i) for i in range(1, 5)} | {(s2.id, i) for i in range(1, 5)}
+        win.fit_by_selection()
+        ca1, _, _ = s1.protein_ca_world_coords()
+        ca2, _, _ = s2.protein_ca_world_coords()
+        assert np.max(np.abs(ca1 - ca2)) < 0.05
+
+        proj.undo()
+        ca1_undo, _, _ = s1.protein_ca_world_coords()
+        assert np.max(np.abs(ca1_undo - ca2)) > 5.0
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_full_length_smith_waterman_figure_blocks_and_docx_export(sample_pdb_file: Path, tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        s1 = load_structures_from_file(sample_pdb_file, selected_chains=["A"], include_ligands=False)[0]
+        s2 = load_structures_from_file(sample_pdb_file, selected_chains=["A"], include_ligands=False)[0]
+        s2.name = "Target2"
+        proj.execute(AddStructuresCommand([s1, s2]), topic="all")
+        # s1 seq is "AFDKAFDK". Construct full-length sequences:
+        # s1 with 10 N-term + 6 C-term flanking residues (exact substring)
+        # s2 with an inserted missing loop ("GGGGGG") in the middle + unmatched extra sequence
+        fl1 = "MMMMMMMMMM" + "AFDKAFDK" + "TTTTTT"
+        fl2 = "AAAAA" + "AFDK" + "GGGGGG" + "AFDK" + "VVV"
+        fasta_path = tmp_path / "full.fasta"
+        fasta_path.write_text(
+            f">Prot1 full\n{fl1}\n>Prot2 loop\n{fl2}\n>Unrelated_Seq\nWWWWWWWWWWWWWWWWWWWW\n",
+            encoding="utf-8",
+        )
+
+        records = parse_fasta_file(fasta_path)
+        report = match_full_length_sequences(proj.structures, records)
+        assert len(report.matched) == 2
+        assert "Unrelated_Seq" in report.unmatched_fasta
+        assert s1.full_length_sequence == fl1
+        assert s1.full_length_map == list(range(10, 18))
+        # Verify SW bridged missing loop for s2
+        assert s2.full_length_sequence == fl2
+        assert s2.full_length_map is not None
+        assert s2.full_length_map[0] == 5 and s2.full_length_map[4] == 15
+
+        # Enter Figure mode ('f') and mark two column blocks [1..3] and [5..7]
+        ev_f = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_F, Qt.NoModifier, "f")
+        assert win._handle_global_key(ev_f) is True
+        assert proj.mode == InteractionMode.FIGURE
+        proj.alignment.set_figure_columns(range(1, 4), True)
+        proj.alignment.set_figure_columns(range(5, 8), True)
+        assert proj.alignment.figure_blocks() == [(1, 4), (5, 8)]
+
+        # Mark (s1.id, 1) as catalytic selection and export .docx
+        proj.selected_residues = {(s1.id, 1)}
+        docx_path = tmp_path / "figure.docx"
+        opts = DocxExportOptions(
+            threshold=0.8,
+            color_mode="conservation",
+            include_sse=True,
+            include_consensus_rows=True,
+            use_full_length_numbering=True,
+            mark_selected_as_catalytic=True,
+        )
+        export_alignment_docx(proj, docx_path, opts)
+        assert docx_path.exists()
+
+        doc = Document(str(docx_path))
+        texts = [p.text for p in doc.paragraphs]
+        assert any(t.startswith("sse\t") for t in texts)
+        assert any(t.startswith("hydroph\t") for t in texts)
+        assert any(t.startswith("polar\t") for t in texts)
+        assert any("Threshold used: 0.80" in t for t in texts)
+        # s1 has N-term 10 + first col 0 = 11 unprinted before col 1 -> "(11)"
+        s1_para = next(p for p in doc.paragraphs if p.text.startswith(f"{s1.name}\t"))
+        assert "(11)" in s1_para.text
+        # s2 has missing loop of 6 + col 4 between blocks -> gap between blocks prints "( 7)" or "(7)"
+        s2_para = next(p for p in doc.paragraphs if p.text.startswith(f"{s2.name}\t"))
+        assert "( 7)" in s2_para.text or "(7)" in s2_para.text
+        # Marked catalytic residue run uses black highlight
+        assert any(r.font.highlight_color == WD_COLOR_INDEX.BLACK for r in s1_para.runs)
+
+        # Round-trip full_length_* and figure_mask through .prometeus ZIP archive
+        proj_path = tmp_path / "with_fl.prometeus"
+        save_project(proj, proj_path)
+        reloaded = load_project(proj_path)
+        assert reloaded.structures[0].full_length_sequence == fl1
+        assert reloaded.structures[0].full_length_map == list(range(10, 18))
+        assert reloaded.alignment.figure_blocks() == [(1, 4), (5, 8)]
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_import_spdbv_project_synthetic_and_sample(tmp_path: Path) -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    # Synthetic 2-layer SPDBV PDB with aligned gap column + custom colors + visibility flags
+    layer1 = build_synthetic_pdb_text(num_res_chain_a=4, include_ligand=True, include_water=False).splitlines()[:-1]
+    layer1 += [
+        "SPDBVf    1  3  1  3  3  3",
+        "SPDBVc 1.00 0.00 0.00 0.63 0.63 0.63 1.00 1.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00 0.00",
+        "SPDBVa    0    1    3    4 65535 65535    6    0",
+        "SPDBVi    1 1 1 0 1",
+        "SPDBVn    ProtA",
+        "SPDBVE",
+    ]
+    layer2 = build_synthetic_pdb_text(
+        num_res_chain_a=5, include_ligand=False, include_water=False, trans=np.array([1.0, 2.0, 3.0])
+    ).splitlines()[:-1]
+    layer2 += [
+        "SPDBVf    1  1  1  1  1",
+        "SPDBVc 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00",
+        "SPDBVa    0    1    2    3    4    5    1",
+        "SPDBVi    2 0 1 0 0",
+        "SPDBVn    ProtB",
+        "END",
+    ]
+    sp_path = tmp_path / "proj_spdbv.pdb"
+    sp_path.write_text("\n".join(layer1 + layer2) + "\n", encoding="utf-8")
+
+    proj = import_spdbv_project(sp_path)
+    assert [st.name for st in proj.structures] == ["ProtA", "ProtB"]
+    assert proj.structures[0].visible is True
+    assert proj.structures[1].visible is False
+    assert proj.structures[0].residue_states[0].color == (255, 0, 0)
+    assert proj.structures[0].residue_states[1].show_sidechain is True
+    assert proj.structures[0].residue_states[2].show_sidechain is False
+    assert proj.alignment.rows[0].cells == [0, 1, None, 2, 3]
+    proj.alignment.validate_invariants({s.id: s for s in proj.structures})
+
+    # Verify save/reload roundtrip on SPDBV imported project
+    saved = tmp_path / "spdbv_conv.prometeus"
+    save_project(proj, saved)
+    reloaded = load_project(saved)
+    assert len(reloaded.structures) == 2
+
+    # Also test against the user's real SPDBV file when accessible on Windows
+    sample_spdbv = Path(r"G:\Mój dysk\Projekt programu 3d\test_spdbv_project.pdb")
+    if sample_spdbv.exists():
+        real_proj = import_spdbv_project(sample_spdbv)
+        assert [st.name for st in real_proj.structures] == ["1GEF", "1HH1", "1OB8"]
+        real_proj.alignment.validate_invariants({s.id: s for s in real_proj.structures})

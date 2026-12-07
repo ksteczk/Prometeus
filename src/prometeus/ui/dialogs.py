@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPushButton,
     QRadioButton,
     QSpinBox,
     QVBoxLayout,
 )
 
+from prometeus.core.constants import RGB
+from prometeus.core.io.docx_export import DocxExportOptions
 from prometeus.core.io.structure_io import FileInspection
-from prometeus.core.project import Preferences
+from prometeus.core.project import Preferences, ProjectState
 
 
 class LoadStructureDialog(QDialog):
@@ -100,7 +108,11 @@ class PreferencesDialog(QDialog):
     def __init__(self, prefs: Preferences, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Prometeus Preferences")
-        self.resize(440, 240)
+        self.resize(470, 400)
+
+        self._helix_rgb: RGB = tuple(prefs.ss_helix_color)
+        self._strand_rgb: RGB = tuple(prefs.ss_strand_color)
+        self._coil_rgb: RGB = tuple(prefs.ss_coil_color)
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -131,6 +143,21 @@ class PreferencesDialog(QDialog):
         self.spin_lasso_thresh.setValue(int(round(prefs.lasso_visibility_threshold * 100)))
         form.addRow("Lasso depth-cue visibility threshold:", self.spin_lasso_thresh)
 
+        self.spin_line_width = QDoubleSpinBox()
+        self.spin_line_width.setRange(0.5, 8.0)
+        self.spin_line_width.setSingleStep(0.5)
+        self.spin_line_width.setSuffix(" px")
+        self.spin_line_width.setValue(float(prefs.line_width))
+        form.addRow("3D line width:", self.spin_line_width)
+
+        self.chk_antialias = QCheckBox("Enable 3D line antialiasing (smooth edges)")
+        self.chk_antialias.setChecked(prefs.antialiasing)
+        form.addRow(self.chk_antialias)
+
+        self.chk_ortho = QCheckBox("Use orthographic projection by default")
+        self.chk_ortho.setChecked(prefs.orthographic)
+        form.addRow(self.chk_ortho)
+
         self.chk_autosave = QCheckBox("Enable periodic project autosave")
         self.chk_autosave.setChecked(prefs.autosave_enabled)
         form.addRow(self.chk_autosave)
@@ -141,15 +168,162 @@ class PreferencesDialog(QDialog):
         self.spin_autosave_min.setValue(max(1, int(prefs.autosave_interval_minutes)))
         form.addRow("Autosave interval:", self.spin_autosave_min)
 
+        ss_box = QGroupBox("Secondary Structure Coloring")
+        ss_layout = QHBoxLayout(ss_box)
+        self.btn_ss_helix = QPushButton("Helix (H)")
+        self.btn_ss_strand = QPushButton("Strand (E)")
+        self.btn_ss_coil = QPushButton("Coil / Loop")
+        btn_ss_reset = QPushButton("Defaults")
+
+        self.btn_ss_helix.clicked.connect(lambda: self._pick_ss_color("helix"))
+        self.btn_ss_strand.clicked.connect(lambda: self._pick_ss_color("strand"))
+        self.btn_ss_coil.clicked.connect(lambda: self._pick_ss_color("coil"))
+        btn_ss_reset.clicked.connect(self._reset_ss_defaults)
+
+        ss_layout.addWidget(self.btn_ss_helix)
+        ss_layout.addWidget(self.btn_ss_strand)
+        ss_layout.addWidget(self.btn_ss_coil)
+        ss_layout.addWidget(btn_ss_reset)
+        layout.addWidget(ss_box)
+        self._refresh_ss_buttons()
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _style_color_btn(self, btn: QPushButton, rgb: RGB) -> None:
+        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        fg = "#111111" if lum > 145 else "#ffffff"
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]}); color: {fg}; "
+            "font-weight: bold; padding: 4px 10px; border: 1px solid #444; border-radius: 4px; }"
+        )
+
+    def _refresh_ss_buttons(self) -> None:
+        self._style_color_btn(self.btn_ss_helix, self._helix_rgb)
+        self._style_color_btn(self.btn_ss_strand, self._strand_rgb)
+        self._style_color_btn(self.btn_ss_coil, self._coil_rgb)
+
+    def _pick_ss_color(self, which: str) -> None:
+        cur = {"helix": self._helix_rgb, "strand": self._strand_rgb, "coil": self._coil_rgb}[which]
+        chosen = QColorDialog.getColor(QColor(*cur), self, f"Choose {which.title()} Color")
+        if chosen.isValid():
+            rgb = (chosen.red(), chosen.green(), chosen.blue())
+            if which == "helix":
+                self._helix_rgb = rgb
+            elif which == "strand":
+                self._strand_rgb = rgb
+            else:
+                self._coil_rgb = rgb
+            self._refresh_ss_buttons()
+
+    def _reset_ss_defaults(self) -> None:
+        self._helix_rgb = (235, 64, 52)
+        self._strand_rgb = (245, 215, 50)
+        self._coil_rgb = (210, 215, 222)
+        self._refresh_ss_buttons()
 
     def apply_to(self, prefs: Preferences) -> None:
         prefs.auto_superpose_on_load = self.chk_auto_sup.isChecked()
         prefs.always_show_chain_dialog = self.chk_chain_dlg.isChecked()
         prefs.default_display = str(self.combo_default_disp.currentData())
         prefs.lasso_visibility_threshold = self.spin_lasso_thresh.value() / 100.0
+        prefs.line_width = float(self.spin_line_width.value())
+        prefs.antialiasing = self.chk_antialias.isChecked()
+        prefs.orthographic = self.chk_ortho.isChecked()
         prefs.autosave_enabled = self.chk_autosave.isChecked()
         prefs.autosave_interval_minutes = self.spin_autosave_min.value()
+        prefs.ss_helix_color = self._helix_rgb
+        prefs.ss_strand_color = self._strand_rgb
+        prefs.ss_coil_color = self._coil_rgb
+
+
+class ExportDocxDialog(QDialog):
+    """Options dialog for publication-style Word (.docx) alignment figure export."""
+
+    def __init__(self, project: ProjectState, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Export Alignment Figure (DOCX)")
+        self.resize(470, 380)
+
+        blocks = project.alignment.figure_blocks()
+        fl_count = sum(1 for st in project.structures if st.full_length_sequence)
+
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"Figure blocks selected: {len(blocks) if blocks else 'All columns (no [f] blocks marked)'}  |  "
+            f"Full-length sequences attached: {fl_count}/{len(project.structures)}"
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        layout.addLayout(form)
+
+        self.spin_thresh = QDoubleSpinBox()
+        self.spin_thresh.setRange(0.0, 1.0)
+        self.spin_thresh.setSingleStep(0.05)
+        self.spin_thresh.setValue(0.80)
+        form.addRow("Conservation threshold:", self.spin_thresh)
+
+        self.chk_ignore_gaps = QCheckBox("Ignore gaps when computing conservation (--use_gaps)")
+        form.addRow(self.chk_ignore_gaps)
+
+        self.combo_color = QComboBox()
+        self.combo_color.addItem("Conservation (Yellow=Hydrophobic, Gray=Polar)", "conservation")
+        self.combo_color.addItem("Prometeus User Colors", "user")
+        self.combo_color.addItem("Black & White (--bw)", "bw")
+        form.addRow("Color scheme:", self.combo_color)
+
+        self.chk_sse = QCheckBox("Include 'sse' secondary structure track")
+        self.chk_sse.setChecked(True)
+        form.addRow(self.chk_sse)
+
+        self.chk_cons = QCheckBox("Include 'hydroph' and 'polar' consensus tracks")
+        self.chk_cons.setChecked(True)
+        form.addRow(self.chk_cons)
+
+        self.chk_full_len = QCheckBox("Use full-length numbering & sequences when loaded (F)")
+        self.chk_full_len.setChecked(True)
+        form.addRow(self.chk_full_len)
+
+        self.edit_catalytic = QLineEdit()
+        self.edit_catalytic.setPlaceholderText("e.g. 123:EDH;201:KR (1-based alignment col)")
+        form.addRow("Catalytic columns:", self.edit_catalytic)
+
+        self.chk_mark_cat = QCheckBox(
+            f"Highlight marked/selected residues as catalytic ({len(project.selected_residues)} marked)"
+        )
+        self.chk_mark_cat.setChecked(bool(project.selected_residues))
+        form.addRow(self.chk_mark_cat)
+
+        self.chk_landscape = QCheckBox("Landscape page orientation")
+        self.chk_landscape.setChecked(False)
+        form.addRow(self.chk_landscape)
+
+        self.spin_font_pt = QDoubleSpinBox()
+        self.spin_font_pt.setRange(4.0, 14.0)
+        self.spin_font_pt.setSingleStep(0.5)
+        self.spin_font_pt.setSuffix(" pt")
+        self.spin_font_pt.setValue(6.0)
+        form.addRow("Font size:", self.spin_font_pt)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def options(self) -> DocxExportOptions:
+        return DocxExportOptions(
+            threshold=float(self.spin_thresh.value()),
+            ignore_gaps=self.chk_ignore_gaps.isChecked(),
+            color_mode=str(self.combo_color.currentData()),
+            include_sse=self.chk_sse.isChecked(),
+            include_consensus_rows=self.chk_cons.isChecked(),
+            use_full_length_numbering=self.chk_full_len.isChecked(),
+            catalytic_spec=self.edit_catalytic.text().strip(),
+            mark_selected_as_catalytic=self.chk_mark_cat.isChecked(),
+            landscape=self.chk_landscape.isChecked(),
+            font_size_pt=float(self.spin_font_pt.value()),
+        )

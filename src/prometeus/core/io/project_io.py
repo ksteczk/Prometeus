@@ -57,6 +57,9 @@ def save_project(project: ProjectState, path: str | Path, camera_state: dict | N
                 "visible": st.visible,
                 "transform": st.transform.tolist(),
                 "residue_states": res_states_data,
+                "full_length_sequence": st.full_length_sequence,
+                "full_length_header": st.full_length_header,
+                "full_length_map": st.full_length_map,
             }
         )
 
@@ -71,6 +74,7 @@ def save_project(project: ProjectState, path: str | Path, camera_state: dict | N
             {"structure_id": r.structure_id, "cells": r.cells}
             for r in project.alignment.rows
         ],
+        "figure_mask": list(project.alignment.figure_mask),
     }
 
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -117,6 +121,14 @@ def load_project(path: str | Path) -> ProjectState:
                 rs.show_sidechain = bool(s_sc)
                 rs.show_ligand = bool(s_lig)
 
+            fl_seq = entry.get("full_length_sequence")
+            fl_hdr = entry.get("full_length_header")
+            fl_map = entry.get("full_length_map")
+            if isinstance(fl_seq, str) and isinstance(fl_map, list) and len(fl_map) == len(st.protein_residue_indices):
+                st.full_length_sequence = fl_seq
+                st.full_length_header = fl_hdr if isinstance(fl_hdr, str) else None
+                st.full_length_map = [int(v) if v is not None else None for v in fl_map]
+
             structures.append(st)
 
     project = ProjectState()
@@ -131,7 +143,9 @@ def load_project(path: str | Path) -> ProjectState:
         for r in manifest.get("alignment", [])
         if project.structure_by_id(r["structure_id"]) is not None
     ]
-    project.alignment = AlignmentModel(rows)
+    raw_mask = manifest.get("figure_mask")
+    fig_mask = [bool(v) for v in raw_mask] if isinstance(raw_mask, list) else None
+    project.alignment = AlignmentModel(rows, figure_mask=fig_mask)
     # Ensure any structure not in alignment gets added
     for st in project.structures:
         project.alignment.add_structure(st)

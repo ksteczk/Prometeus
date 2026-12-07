@@ -167,37 +167,40 @@ def infer_distance_bonds(
     infer_orders: bool = True,
     existing_pairs: set[tuple[int, int]] | None = None,
 ) -> list[Bond]:
-    """Infer covalent bonds among `atom_indices` using covalent radii."""
+    """Infer covalent bonds among `atom_indices` using covalent radii (vectorized)."""
     n = len(atom_indices)
     if n < 2:
         return []
 
     seen = set(existing_pairs) if existing_pairs else set()
-    bonds: list[Bond] = []
-    sub_coords = coords[np.asarray(atom_indices, dtype=np.int64)]
-    radii = [_covalent_radius(elements[idx]) for idx in atom_indices]
+    idx_arr = np.asarray(atom_indices, dtype=np.int64)
+    sub_coords = coords[idx_arr]
+    elems = [elements[idx].strip().upper() for idx in atom_indices]
+    radii = np.array([_covalent_radius(el) for el in elems], dtype=np.float64)
+    is_h = np.array([el in ("H", "D") for el in elems], dtype=bool)
 
-    for i in range(n):
-        ai = atom_indices[i]
-        ei = elements[ai].strip().upper()
-        ri = radii[i]
-        ci = sub_coords[i]
-        for j in range(i + 1, n):
-            aj = atom_indices[j]
-            ej = elements[aj].strip().upper()
-            # Never bond two hydrogens together unless explicitly H2
-            if ei in ("H", "D") and ej in ("H", "D"):
-                continue
-            pair = (ai, aj) if ai < aj else (aj, ai)
-            if pair in seen:
-                continue
-            diff = ci - sub_coords[j]
-            dist = float(math.sqrt(float(np.dot(diff, diff))))
-            max_d = ri + radii[j] + 0.45
-            if 0.4 < dist <= max_d:
-                order = _infer_ligand_bond_order(ei, ej, dist) if infer_orders else 1
-                bonds.append(Bond(pair[0], pair[1], order))
-                seen.add(pair)
+    diff = sub_coords[:, None, :] - sub_coords[None, :, :]
+    dist2 = np.sum(diff * diff, axis=2)
+    max_d = radii[:, None] + radii[None, :] + 0.45
+
+    tri = np.triu(np.ones((n, n), dtype=bool), k=1)
+    hh_excl = is_h[:, None] & is_h[None, :]
+    valid = tri & (~hh_excl) & (dist2 > 0.16) & (dist2 <= max_d * max_d)
+
+    rows_i, cols_j = np.nonzero(valid)
+    bonds: list[Bond] = []
+    for k in range(len(rows_i)):
+        i = int(rows_i[k])
+        j = int(cols_j[k])
+        ai = int(atom_indices[i])
+        aj = int(atom_indices[j])
+        pair = (ai, aj) if ai < aj else (aj, ai)
+        if pair in seen:
+            continue
+        dist = math.sqrt(float(dist2[i, j]))
+        order = _infer_ligand_bond_order(elems[i], elems[j], dist) if infer_orders else 1
+        bonds.append(Bond(pair[0], pair[1], order))
+        seen.add(pair)
     return bonds
 
 
@@ -243,22 +246,23 @@ def build_residue_bonds(
         # Attach hydrogens (if present in PDB/CIF) to nearest heavy atom by distance
         h_indices = [idx for idx in atom_indices if elements[idx].strip().upper() in ("H", "D")]
         if h_indices:
-            heavy_indices = [idx for idx in atom_indices if idx not in h_indices]
-            for hi in h_indices:
-                hc = coords[hi]
-                best_heavy = None
-                best_d = 1.65
-                for k in heavy_indices:
-                    diff = hc - coords[k]
-                    d = float(math.sqrt(float(np.dot(diff, diff))))
-                    if 0.4 < d < best_d:
-                        best_d = d
-                        best_heavy = k
-                if best_heavy is not None:
-                    pair = (hi, best_heavy) if hi < best_heavy else (best_heavy, hi)
-                    if pair not in seen_pairs:
-                        seen_pairs.add(pair)
-                        bonds.append(Bond(pair[0], pair[1], 1))
+            h_set = set(h_indices)
+            heavy_indices = [idx for idx in atom_indices if idx not in h_set]
+            if heavy_indices:
+                h_coords = coords[np.asarray(h_indices, dtype=np.int64)]
+                heavy_coords = coords[np.asarray(heavy_indices, dtype=np.int64)]
+                diff = h_coords[:, None, :] - heavy_coords[None, :, :]
+                dist2 = np.sum(diff * diff, axis=2)
+                best_cols = np.argmin(dist2, axis=1)
+                for row_h, hi in enumerate(h_indices):
+                    col_k = int(best_cols[row_h])
+                    d2 = float(dist2[row_h, col_k])
+                    if 0.16 < d2 < 1.65 * 1.65:
+                        best_heavy = heavy_indices[col_k]
+                        pair = (hi, best_heavy) if hi < best_heavy else (best_heavy, hi)
+                        if pair not in seen_pairs:
+                            seen_pairs.add(pair)
+                            bonds.append(Bond(pair[0], pair[1], 1))
         return bonds
 
     # Non-standard residue or ligand: use CCD bonds if provided, plus distance fallback

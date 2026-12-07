@@ -35,6 +35,8 @@ class Camera:
         self.distance: float = 60.0
         self.fov_deg: float = 40.0
         self.slab_half: float = 35.0
+        self.slab_offset: float = 0.0
+        self.orthographic: bool = True
         self.near_plane: float = 0.5
         self.far_plane: float = 2000.0
 
@@ -45,6 +47,8 @@ class Camera:
             "distance": float(self.distance),
             "fov_deg": float(self.fov_deg),
             "slab_half": float(self.slab_half),
+            "slab_offset": float(self.slab_offset),
+            "orthographic": bool(self.orthographic),
         }
 
     def from_dict(self, data: dict) -> None:
@@ -58,6 +62,10 @@ class Camera:
             self.fov_deg = float(data["fov_deg"])
         if "slab_half" in data:
             self.slab_half = max(2.0, float(data["slab_half"]))
+        if "slab_offset" in data:
+            self.slab_offset = float(data["slab_offset"])
+        if "orthographic" in data:
+            self.orthographic = bool(data["orthographic"])
 
     def view_matrix(self) -> np.ndarray:
         """4x4 view matrix V where p_eye = V @ [p_world, 1]."""
@@ -67,12 +75,24 @@ class Camera:
         return v
 
     def projection_matrix(self, aspect: float) -> np.ndarray:
-        """4x4 perspective projection matrix P (OpenGL NDC z in [-1, 1])."""
+        """4x4 perspective or orthographic projection matrix P (OpenGL NDC z in [-1, 1])."""
         aspect = max(1e-4, float(aspect))
+        p = np.zeros((4, 4), dtype=np.float64)
+        if self.orthographic:
+            half_h = max(0.5, self.distance * math.tan(math.radians(self.fov_deg) * 0.5))
+            half_w = max(0.5, half_h * aspect)
+            z_far = max(500.0, self.distance + abs(self.slab_offset) + self.slab_half * 2.0 + 200.0)
+            z_near = -z_far
+            p[0, 0] = 1.0 / half_w
+            p[1, 1] = 1.0 / half_h
+            p[2, 2] = -2.0 / (z_far - z_near)
+            p[2, 3] = -(z_far + z_near) / (z_far - z_near)
+            p[3, 3] = 1.0
+            return p
+
         f = 1.0 / math.tan(math.radians(self.fov_deg) * 0.5)
         z_near = self.near_plane
-        z_far = max(z_near + 10.0, self.distance + max(self.slab_half * 2.0, 500.0))
-        p = np.zeros((4, 4), dtype=np.float64)
+        z_far = max(z_near + 10.0, self.distance + abs(self.slab_offset) + max(self.slab_half * 2.0, 500.0))
         p[0, 0] = f / aspect
         p[1, 1] = f
         p[2, 2] = (z_far + z_near) / (z_near - z_far)
@@ -97,7 +117,12 @@ class Camera:
     def adjust_slab(self, factor: float) -> None:
         self.slab_half = float(np.clip(self.slab_half * factor, 2.0, 500.0))
 
+    def shift_slab(self, delta: float) -> None:
+        limit = max(200.0, self.distance * 1.5)
+        self.slab_offset = float(np.clip(self.slab_offset + delta, -limit, limit))
+
     def fit_points(self, world_pts: np.ndarray) -> None:
+        self.slab_offset = 0.0
         if len(world_pts) == 0:
             self.pivot = np.zeros(3, dtype=np.float64)
             self.distance = 60.0
@@ -113,11 +138,11 @@ class Camera:
 
     @property
     def z_front(self) -> float:
-        return -self.distance + self.slab_half
+        return -self.distance + self.slab_offset + self.slab_half
 
     @property
     def z_back(self) -> float:
-        return -self.distance - self.slab_half
+        return -self.distance + self.slab_offset - self.slab_half
 
     def depth_cue_factors(self, world_pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Compute exact depth-cue brightness [0..1] and slab membership for world points."""
@@ -129,7 +154,9 @@ class Camera:
         zb = self.z_back
         span = max(1e-4, zf - zb)
         t = np.clip((z_eye - zb) / span, 0.0, 1.0)
-        inside_slab = (z_eye >= zb) & (z_eye <= zf) & (z_eye <= -self.near_plane)
+        inside_slab = (z_eye >= zb) & (z_eye <= zf)
+        if not self.orthographic:
+            inside_slab &= z_eye <= -self.near_plane
         return t, inside_slab
 
     def project_points(

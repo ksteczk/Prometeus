@@ -25,8 +25,9 @@ class AlignmentRow:
 class AlignmentModel:
     """Column-synchronized multiple sequence alignment coupled 1:1 to ProteinStructure residues."""
 
-    def __init__(self, rows: list[AlignmentRow] | None = None) -> None:
+    def __init__(self, rows: list[AlignmentRow] | None = None, figure_mask: list[bool] | None = None) -> None:
         self.rows: list[AlignmentRow] = rows if rows is not None else []
+        self.figure_mask: list[bool] = list(figure_mask) if figure_mask is not None else []
         self._normalize_lengths()
 
     @property
@@ -40,6 +41,37 @@ class AlignmentModel:
         for row in self.rows:
             if len(row.cells) < width:
                 row.cells.extend([None] * (width - len(row.cells)))
+        if len(self.figure_mask) < width:
+            self.figure_mask.extend([False] * (width - len(self.figure_mask)))
+        elif len(self.figure_mask) > width:
+            del self.figure_mask[width:]
+
+    def set_figure_columns(self, cols: Iterable[int], value: bool) -> None:
+        self._normalize_lengths()
+        n = len(self.figure_mask)
+        for c in cols:
+            if 0 <= c < n:
+                self.figure_mask[c] = bool(value)
+
+    def clear_figure_mask(self) -> None:
+        self.figure_mask = [False] * self.num_cols
+
+    def figure_blocks(self) -> list[tuple[int, int]]:
+        """Return contiguous half-open [start, end) column intervals marked for figure export."""
+        self._normalize_lengths()
+        blocks: list[tuple[int, int]] = []
+        n = len(self.figure_mask)
+        i = 0
+        while i < n:
+            if not self.figure_mask[i]:
+                i += 1
+                continue
+            j = i + 1
+            while j < n and self.figure_mask[j]:
+                j += 1
+            blocks.append((i, j))
+            i = j
+        return blocks
 
     def row_index_by_id(self, structure_id: str) -> int | None:
         for idx, r in enumerate(self.rows):
@@ -84,6 +116,7 @@ class AlignmentModel:
             # All columns are gaps (e.g. empty sequences)
             for r in self.rows:
                 r.cells.clear()
+            self.figure_mask.clear()
             return
         last_non_gap = n_cols - 1
         while last_non_gap > first_non_gap and all(r.cells[last_non_gap] is None for r in self.rows):
@@ -91,6 +124,7 @@ class AlignmentModel:
         if first_non_gap > 0 or last_non_gap < n_cols - 1:
             for r in self.rows:
                 r.cells = r.cells[first_non_gap : last_non_gap + 1]
+            self.figure_mask = self.figure_mask[first_non_gap : last_non_gap + 1]
 
     # ------------------------------------------------------------------
     # Insight II mouse drag operations
@@ -287,15 +321,19 @@ class AlignmentModel:
         # Build updated rows column-by-column
         orig_len = len(t_row)
         new_rows: list[list[int | None]] = [[] for _ in self.rows]
+        new_mask: list[bool] = []
+        old_mask = self.figure_mask
 
         for orig_col in range(orig_len + 1):
             for m_val in extra_cols_before.get(orig_col, ()):
+                new_mask.append(False)
                 for r_i in range(len(self.rows)):
                     if r_i == m_idx:
                         new_rows[r_i].append(m_val)
                     else:
                         new_rows[r_i].append(None)
             if orig_col < orig_len:
+                new_mask.append(old_mask[orig_col] if orig_col < len(old_mask) else False)
                 for r_i, old_row in enumerate(self.rows):
                     if r_i == m_idx:
                         new_rows[r_i].append(mobile_at_orig_col.get(orig_col, None))
@@ -304,6 +342,7 @@ class AlignmentModel:
 
         for r_i, row in enumerate(self.rows):
             row.cells = new_rows[r_i]
+        self.figure_mask = new_mask
         self.trim_common_edges()
 
     def residue_column(self, structure_id: str, prot_pos: int) -> int | None:
