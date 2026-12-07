@@ -296,6 +296,20 @@ class MainWindow(QMainWindow):
         key = event.key()
         mods = event.modifiers()
 
+        if event.isAutoRepeat():
+            if key in (
+                Qt.Key_C,
+                Qt.Key_D,
+                Qt.Key_H,
+                Qt.Key_S,
+                Qt.Key_A,
+                Qt.Key_Escape,
+                Qt.Key_Return,
+                Qt.Key_Enter,
+                Qt.Key_0,
+            ) or (Qt.Key_1 <= key <= Qt.Key_9):
+                return True
+
         if mods & Qt.ControlModifier:
             if key == Qt.Key_S:
                 if mods & Qt.ShiftModifier:
@@ -358,10 +372,18 @@ class MainWindow(QMainWindow):
     # Mode & Popup Actions
     # ------------------------------------------------------------------
 
-    def _exit_to_navigate(self) -> None:
+    def _close_active_popup(self) -> None:
         if self._active_popup is not None:
-            self._active_popup.close()
+            popup = self._active_popup
             self._active_popup = None
+            popup.close()
+
+    def _on_popup_destroyed(self, obj=None) -> None:
+        if self._active_popup is obj:
+            self._active_popup = None
+
+    def _exit_to_navigate(self) -> None:
+        self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
         self.project.mode = InteractionMode.NAVIGATE
         self.project.superpose.reset()
@@ -369,12 +391,15 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Navigate mode")
 
     def _trigger_color_mode_popup(self) -> None:
+        self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
         self.project.mode = InteractionMode.COLOR
         self.project.superpose.reset()
         self.canvas.mark_geometry_dirty(structure_ids=None if was_sup else set())
         popup = ColorMatrixPopup(selection_count=len(self.project.selected_residues), parent=self)
         popup.colorSelected.connect(self._on_popup_color_chosen)
+        popup.cancelled.connect(self._exit_to_navigate)
+        popup.destroyed.connect(self._on_popup_destroyed)
         self._active_popup = popup
         popup.popup_at_cursor()
 
@@ -402,6 +427,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Color mode active: {desc}")
 
     def _trigger_display_popup(self, *, is_hide: bool) -> None:
+        self._close_active_popup()
         was_sup = self.project.mode == InteractionMode.SUPERPOSE
         self.project.mode = InteractionMode.HIDE if is_hide else InteractionMode.DISPLAY
         self.project.superpose.reset()
@@ -412,6 +438,8 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         popup.aspectSelected.connect(self._on_display_aspect_chosen)
+        popup.cancelled.connect(self._exit_to_navigate)
+        popup.destroyed.connect(self._on_popup_destroyed)
         self._active_popup = popup
         popup.popup_at_cursor()
 

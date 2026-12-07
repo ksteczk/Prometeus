@@ -227,14 +227,23 @@ class MolCanvasWidget(QOpenGLWidget):
 
         # Lasso polygon
         if self._is_lassoing and len(self._lasso_points) >= 2:
-            path = QPainterPath()
-            path.moveTo(self._lasso_points[0])
+            poly_path = QPainterPath()
+            poly_path.moveTo(self._lasso_points[0])
             for pt in self._lasso_points[1:]:
-                path.lineTo(pt)
-            path.closeSubpath()
-            painter.setBrush(QColor(0, 220, 220, 32))
-            painter.setPen(QPen(QColor(0, 235, 235, 210), 1.5, Qt.DashLine))
-            painter.drawPath(path)
+                poly_path.lineTo(pt)
+            # Subtle translucent fill + solid bright trail + dashed closing line
+            closed_path = QPainterPath(poly_path)
+            closed_path.closeSubpath()
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 225, 225, 36))
+            painter.drawPath(closed_path)
+
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(0, 245, 245, 240), 2.0, Qt.SolidLine))
+            painter.drawPath(poly_path)
+
+            painter.setPen(QPen(QColor(0, 245, 245, 160), 1.4, Qt.DashLine))
+            painter.drawLine(self._lasso_points[-1], self._lasso_points[0])
 
         # Compact HUD badge in top-left corner
         mode = self.project.mode
@@ -402,9 +411,13 @@ class MolCanvasWidget(QOpenGLWidget):
             if dist >= 4.0:
                 self._lmb_moved = True
             if self._is_lassoing and self.project.mode == InteractionMode.NAVIGATE:
-                if math.hypot(dx, dy) >= 2.0:
+                if not self._lasso_points:
                     self._lasso_points.append(pos)
-                    self.update()
+                else:
+                    last_pt = self._lasso_points[-1]
+                    if math.hypot(pos.x() - last_pt.x(), pos.y() - last_pt.y()) >= 3.0:
+                        self._lasso_points.append(pos)
+                        self.update()
             return
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:

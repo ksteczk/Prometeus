@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication, QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from prometeus.core.constants import PALETTE_5X5, RGB
+from prometeus.core.constants import PALETTE_5X5, QUICK_COLORS_1_TO_9, RGB
 
 
 def _move_near_cursor_clamped(widget: QWidget) -> None:
@@ -33,6 +33,7 @@ class ColorMatrixPopup(QWidget):
     """5x5 color matrix popup triggered by 'c' near the mouse cursor."""
 
     colorSelected = Signal(object, bool)  # (RGB | None, apply_to_selection)
+    cancelled = Signal()
 
     def __init__(self, selection_count: int = 0, parent=None) -> None:
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
@@ -106,11 +107,32 @@ class ColorMatrixPopup(QWidget):
         _move_near_cursor_clamped(self)
         self.show()
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.isAutoRepeat():
+            event.accept()
+            return
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        if Qt.Key_1 <= key <= Qt.Key_9:
+            self._pick(QUICK_COLORS_1_TO_9[key - Qt.Key_1], False)
+            event.accept()
+            return
+        if key == Qt.Key_0:
+            self._pick(None, False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class DisplayModePopup(QWidget):
     """Floating aspect list popup triggered by 'd' (Display) or 'h' (Hide)."""
 
     aspectSelected = Signal(str, bool)  # (aspect_name, apply_to_selection)
+    cancelled = Signal()
 
     _OPTIONS: tuple[tuple[str, str], ...] = (
         ("sidechain", "Sidechain"),
@@ -169,3 +191,14 @@ class DisplayModePopup(QWidget):
     def popup_at_cursor(self) -> None:
         _move_near_cursor_clamped(self)
         self.show()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.isAutoRepeat():
+            event.accept()
+            return
+        if event.key() == Qt.Key_Escape:
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)

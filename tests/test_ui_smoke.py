@@ -214,3 +214,45 @@ def test_global_ctrl_s_and_autosave(sample_pdb_file: Path, tmp_path: Path) -> No
 
     win.close()
     app.processEvents()
+
+
+def test_popup_single_instance_esc_and_slow_lasso_points() -> None:
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    win.show()
+    win.activateWindow()
+    app.processEvents()
+
+    # First 'd' opens one popup; auto-repeated 'd' events must not spawn extra popups
+    ev_d = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_D, Qt.NoModifier, "d", False, 1)
+    assert win._handle_global_key(ev_d) is True
+    first_popup = win._active_popup
+    assert first_popup is not None
+
+    ev_d_rep = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_D, Qt.NoModifier, "d", True, 1)
+    assert win._handle_global_key(ev_d_rep) is True
+    assert win._active_popup is first_popup
+
+    # Esc inside popup closes it and returns to NAVIGATE
+    ev_esc = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+    first_popup.keyPressEvent(ev_esc)
+    app.processEvents()
+    assert proj.mode == InteractionMode.NAVIGATE
+
+    # Slow 1px-per-event mouse moves during lasso must still accumulate trail points
+    canvas = win.canvas
+    canvas.resize(400, 300)
+    press = QMouseEvent(QEvent.MouseButtonPress, QPointF(50, 50), QPointF(50, 50), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    canvas.mousePressEvent(press)
+    for step in range(1, 25):
+        pt = QPointF(50 + step, 50)
+        mv = QMouseEvent(QEvent.MouseMove, pt, pt, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+        canvas.mouseMoveEvent(mv)
+    assert len(canvas._lasso_points) >= 6
+
+    win.close()
+    app.processEvents()

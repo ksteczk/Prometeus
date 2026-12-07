@@ -127,3 +127,8 @@ tests/                       # Testy pytest (uruchamiane na Windows i Linux z QT
 - Dodano automatyczny zapis projektu co 5 minut (`QTimer` + atomowy zapis przez plik `.tmp`, konfigurowalne w `Settings -> Preferences...`): zapisuje do `<projekt>.autosave.prometeus` (lub `~/.prometeus/autosave.prometeus` dla niezapisanego projektu) wyłącznie gdy nastąpiły zmiany.
 - Dodano test `test_global_ctrl_s_and_autosave` w `tests/test_ui_smoke.py`.
 - Podbite do wersji `0.1.2` (`pyproject.toml`, `src/prometeus/__init__.py`, `CITATION.cff`) i wypchnięty tag `v0.1.2` pod automatyczny Release.
+
+### 2026-12-07 (cz. 6) — Blokada powielania okienek `c`/`d`/`h` przy przytrzymaniu klawisza i widoczny ślad lassa (`v0.1.3`)
+- Zignorowano zdarzenia auto-repeat (`event.isAutoRepeat()`) dla skrótów trybów w `MainWindow._handle_global_key` oraz w `ColorMatrixPopup` / `DisplayModePopup` (`src/prometeus/ui/popups.py`), dodając bezpieczne zamykanie poprzedniego popupu (`_close_active_popup`) i powrót do `NAVIGATE` po wciśnięciu `Esc` w aktywnym popupie.
+- Naprawiono zbieranie punktów lassa w `MolCanvasWidget.mouseMoveEvent()` (`src/prometeus/render/gl_canvas.py` — porównanie odległości od ostatniego punktu śladu `_lasso_points[-1]` zamiast per-event `dx, dy`) oraz poprawiono rysowanie konturu i zamykającej linii przerywanej w `_draw_overlay()`.
+- Dodano test `test_popup_single_instance_esc_and_slow_lasso_points` w `tests/test_ui_smoke.py`; podbito wersję do `0.1.3` i wypchnięto tag `v0.1.3`.
