@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prometeus"
+version = "0.1.0"
+description = "3D protein structure viewer, superposition tool, and Insight II-style manual structural sequence aligner"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7",
+    "moderngl>=5.10",
+    "numpy>=1.26",
+    "gemmi>=0.6.5",
+    "tmtools>=0.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pyinstaller>=6.0",
+]
+linux-dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+prometeus = "prometeus.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
