@@ -119,4 +119,5 @@ tests/                       # Testy pytest (uruchamiane na Windows i Linux z QT
 ### 2026-12-07 (cz. 4) — GitHub Actions CI & Releases (`v0.1.1`)
 - Dodano workflow CI (`.github/workflows/ci.yml`) uruchamiający `pytest` na `ubuntu-latest` (Python 3.11/3.12) oraz `windows-latest` (Python 3.12).
 - Dodano workflow dystrybucyjny (`.github/workflows/release.yml`), który przy każdym tagu `v*` automatycznie testuje, buduje samodzielne binarki `Prometeus.exe` (Windows) oraz `Prometeus-linux-x86_64.tar.gz` (Linux), weryfikuje je przez `--version` / `--smoke-test` i publikuje w **GitHub Releases**.
-- Zaktualizowano `README.md` o sekcję pobierania gotowych binarek, podbito wersję do `0.1.1` (`pyproject.toml`, `src/prometeus/__init__.py`), przebudowano lokalne `Prometeus.exe` i wypchnięto tag `v0.1.1`.
+- - Zaktualizowano `README.md` o sekcję pobierania gotowych binarek, podbito wersję do `0.1.1` (`pyproject.toml`, `src/prometeus/__init__.py`), przebudowano lokalne `Prometeus.exe` i wypchnięto tag `v0.1.1`.
+- Dodano informację o autorze i afiliacji (`Kamil Steczkiewicz`, IBB PAN) w `README.md` oraz plik `CITATION.cff` pod cytowania GitHub / Zenodo DOI.

@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+title: "Prometeus: 3D protein structure viewer, superposition tool, and Insight II-style manual structural sequence aligner"
+message: "If you use Prometeus in your research, please cite it using the metadata below."
+type: software
+authors:
+  - given-names: Kamil
+    family-names: Steczkiewicz
+    affiliation: "Institute of Biochemistry and Biophysics, Polish Academy of Sciences"
+repository-code: "https://github.com/ksteczk/Prometeus"
+version: "0.1.1"
+date-released: "2026-12-07"

@@ -203,3 +203,11 @@ packaging/
 └── build_win.ps1
 tests/
 ```
+
+---
+
+## Author & Citation
+
+Created by **Kamil Steczkiewicz** at the **Institute of Biochemistry and Biophysics, Polish Academy of Sciences**.
+
+If you use Prometeus in your research, please cite this repository (see [CITATION.cff](CITATION.cff) or the **Cite this repository** button on GitHub). To obtain a citable **DOI**, link this GitHub repository to [Zenodo](https://zenodo.org) (`Settings -> GitHub` in Zenodo) — every GitHub Release (`v*`) will then automatically receive a permanent Zenodo DOI.
