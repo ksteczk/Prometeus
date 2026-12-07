@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QUrl
+from PySide6.QtCore import QEvent, QTimer, Qt, QUrl
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -58,6 +59,7 @@ class MainWindow(QMainWindow):
         self.current_project_path: Path | None = None
         self._active_popup: QWidget | None = None
         self._pending_dirty_struct_ids: set[str] | None = None
+        self._dirty_since_autosave: bool = False
 
         self.setWindowTitle(f"Prometeus {__version__} — 3D Structural Alignment")
         self.resize(1120, 780)
@@ -117,7 +119,12 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self)
 
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.timeout.connect(self.perform_autosave)
+        self._sync_autosave_timer()
+
         self._refresh_all("all")
+        self._dirty_since_autosave = False
 
     def show_satellite_windows(self) -> None:
         self.sequence_win.show()
@@ -290,6 +297,12 @@ class MainWindow(QMainWindow):
         mods = event.modifiers()
 
         if mods & Qt.ControlModifier:
+            if key == Qt.Key_S:
+                if mods & Qt.ShiftModifier:
+                    self.save_project_as_dialog()
+                else:
+                    self.save_project_quick()
+                return True
             if key == Qt.Key_Z:
                 if mods & Qt.ShiftModifier:
                     self.project.redo()
@@ -753,13 +766,16 @@ class MainWindow(QMainWindow):
             self.canvas.fit_view()
         self.current_project_path = path
         self.setWindowTitle(f"Prometeus {__version__} — {path.name}")
+        self._sync_autosave_timer()
         self._refresh_all("all")
+        self._dirty_since_autosave = False
 
     def save_project_quick(self) -> None:
         if self.current_project_path is None:
             self.save_project_as_dialog()
             return
         save_project(self.project, self.current_project_path, camera_state=self.canvas.camera.to_dict())
+        self._dirty_since_autosave = False
         self.statusBar().showMessage(f"Saved project to {self.current_project_path}", 4000)
 
     def save_project_as_dialog(self) -> None:
@@ -771,8 +787,39 @@ class MainWindow(QMainWindow):
             out = out.with_suffix(".prometeus")
         save_project(self.project, out, camera_state=self.canvas.camera.to_dict())
         self.current_project_path = out
+        self._dirty_since_autosave = False
         self.setWindowTitle(f"Prometeus {__version__} — {out.name}")
         self.statusBar().showMessage(f"Saved project to {out}", 4000)
+
+    def autosave_path(self) -> Path:
+        if self.current_project_path is not None:
+            return self.current_project_path.with_name(f"{self.current_project_path.stem}.autosave.prometeus")
+        return Path.home() / ".prometeus" / "autosave.prometeus"
+
+    def _sync_autosave_timer(self) -> None:
+        if self.project.preferences.autosave_enabled:
+            mins = max(1, int(self.project.preferences.autosave_interval_minutes))
+            self._autosave_timer.start(mins * 60_000)
+        else:
+            self._autosave_timer.stop()
+
+    def perform_autosave(self) -> Path | None:
+        if not self.project.preferences.autosave_enabled:
+            return None
+        if not self.project.structures or not self._dirty_since_autosave:
+            return None
+        dest = self.autosave_path()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".prometeus.tmp")
+        try:
+            save_project(self.project, tmp, camera_state=self.canvas.camera.to_dict())
+            os.replace(tmp, dest)
+            self._dirty_since_autosave = False
+            self.statusBar().showMessage(f"Autosaved: {dest.name}", 4000)
+            return dest
+        except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 5000)
+            return None
 
     def export_fasta_dialog(self) -> None:
         if not self.project.structures:
@@ -804,6 +851,7 @@ class MainWindow(QMainWindow):
         dlg = PreferencesDialog(self.project.preferences, self)
         if dlg.exec() == PreferencesDialog.Accepted:
             dlg.apply_to(self.project.preferences)
+            self._sync_autosave_timer()
             self.statusBar().showMessage("Preferences updated", 3000)
 
     # ------------------------------------------------------------------
@@ -825,6 +873,8 @@ class MainWindow(QMainWindow):
 
         self.act_undo.setEnabled(self.project.undo_stack.can_undo)
         self.act_redo.setEnabled(self.project.undo_stack.can_redo)
+        if topic in ("all", "color", "display", "transform", "alignment"):
+            self._dirty_since_autosave = True
 
         if topic == "color":
             self.canvas.mark_geometry_dirty(structure_ids=dirty_ids)

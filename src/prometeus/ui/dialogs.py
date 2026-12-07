@@ -131,6 +131,16 @@ class PreferencesDialog(QDialog):
         self.spin_lasso_thresh.setValue(int(round(prefs.lasso_visibility_threshold * 100)))
         form.addRow("Lasso depth-cue visibility threshold:", self.spin_lasso_thresh)
 
+        self.chk_autosave = QCheckBox("Enable periodic project autosave")
+        self.chk_autosave.setChecked(prefs.autosave_enabled)
+        form.addRow(self.chk_autosave)
+
+        self.spin_autosave_min = QSpinBox()
+        self.spin_autosave_min.setRange(1, 60)
+        self.spin_autosave_min.setSuffix(" min")
+        self.spin_autosave_min.setValue(max(1, int(prefs.autosave_interval_minutes)))
+        form.addRow("Autosave interval:", self.spin_autosave_min)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -141,3 +151,5 @@ class PreferencesDialog(QDialog):
         prefs.always_show_chain_dialog = self.chk_chain_dlg.isChecked()
         prefs.default_display = str(self.combo_default_disp.currentData())
         prefs.lasso_visibility_threshold = self.spin_lasso_thresh.value() / 100.0
+        prefs.autosave_enabled = self.chk_autosave.isChecked()
+        prefs.autosave_interval_minutes = self.spin_autosave_min.value()

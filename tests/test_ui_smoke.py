@@ -184,3 +184,33 @@ def test_sequence_superpose_click_and_active_ref_load(tmp_path: Path) -> None:
 
     win.close()
     app.processEvents()
+
+
+def test_global_ctrl_s_and_autosave(sample_pdb_file: Path, tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+
+    proj = ProjectState()
+    win = MainWindow(proj)
+    assert win.perform_autosave() is None  # No structures loaded yet
+
+    structs = load_structures_from_file(sample_pdb_file, selected_chains=["A"], include_ligands=False)
+    proj.execute(AddStructuresCommand(structs), topic="all")
+    target_proj = tmp_path / "work.prometeus"
+    win.current_project_path = target_proj
+
+    # Global Ctrl+S saves directly to current_project_path and clears dirty flag
+    ev_save = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_S, Qt.ControlModifier, "s")
+    assert win._handle_global_key(ev_save) is True
+    assert target_proj.exists()
+    assert win.perform_autosave() is None  # Clean right after manual save
+
+    # Mutate project -> perform_autosave writes companion .autosave.prometeus
+    proj.execute(ColorResiduesCommand([(structs[0].id, 0)], (255, 70, 70)), topic="color")
+    auto_file = win.perform_autosave()
+    assert auto_file is not None
+    assert auto_file.name == "work.autosave.prometeus"
+    assert auto_file.exists()
+    assert win.perform_autosave() is None  # Clean again until next edit
+
+    win.close()
+    app.processEvents()

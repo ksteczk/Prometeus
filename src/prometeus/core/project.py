@@ -33,6 +33,8 @@ class Preferences:
     sequence_wrap: bool = True
     sequence_font_size: int = 12
     sequence_color_mode: str = "text"  # "text" | "block"
+    autosave_enabled: bool = True
+    autosave_interval_minutes: int = 5
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

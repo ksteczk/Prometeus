@@ -148,6 +148,7 @@ C:\tmp\Prometeus\.venv-win\Scripts\pytest.exe tests -v
 | **`a`** *(in `s` mode)* | Arm automatic **TM-align**: click either the green or orange structure (3D or Sequence) to align it onto the other. A banner offers one-click transfer of the TM-align sequence correspondence without disturbing other aligned sequences. |
 | **`Enter`** *(in `s` mode)* | Apply manual **Kabsch SVD** superposition after picking ≥ 3 alternating atom pairs in 3D (the first atom of the first pair defines mobile → target direction). |
 | **`Esc`** | Exit current mode and return to **Navigate** mode. |
+| **`Ctrl+S` / `Ctrl+Shift+S`** | Save project (`.prometeus`) / Save Project As (works across all windows; automatic backup every 5 min). |
 | **`Ctrl+Z` / `Ctrl+Y`** | Undo / Redo (colors, display toggles, alignment drags, superpositions, structure add/remove). |
 
 ### Sequence Alignment Window (Insight II Style)

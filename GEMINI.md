@@ -121,3 +121,8 @@ tests/                       # Testy pytest (uruchamiane na Windows i Linux z QT
 - Dodano workflow dystrybucyjny (`.github/workflows/release.yml`), który przy każdym tagu `v*` automatycznie testuje, buduje samodzielne binarki `Prometeus.exe` (Windows) oraz `Prometeus-linux-x86_64.tar.gz` (Linux), weryfikuje je przez `--version` / `--smoke-test` i publikuje w **GitHub Releases**.
 - - Zaktualizowano `README.md` o sekcję pobierania gotowych binarek, podbito wersję do `0.1.1` (`pyproject.toml`, `src/prometeus/__init__.py`), przebudowano lokalne `Prometeus.exe` i wypchnięto tag `v0.1.1`.
 - Dodano informację o autorze i afiliacji (`Kamil Steczkiewicz`, IBB PAN) w `README.md` oraz plik `CITATION.cff` pod cytowania GitHub / Zenodo DOI.
+
+### 2026-12-07 (cz. 5) — Globalne `Ctrl+S` i automatyczny zapis co 5 minut
+- Dodano obsługę `Ctrl+S` (`save_project_quick()`) i `Ctrl+Shift+S` (`save_project_as_dialog()`) w globalnym filtrze klawiszy `MainWindow._handle_global_key`, dzięki czemu skrót działa z każdego okna (MainWindow, SequenceWindow, ControlPanel).
+- Dodano automatyczny zapis projektu co 5 minut (`QTimer` + atomowy zapis przez plik `.tmp`, konfigurowalne w `Settings -> Preferences...`): zapisuje do `<projekt>.autosave.prometeus` (lub `~/.prometeus/autosave.prometeus` dla niezapisanego projektu) wyłącznie gdy nastąpiły zmiany.
+- Dodano test `test_global_ctrl_s_and_autosave` w `tests/test_ui_smoke.py`.
