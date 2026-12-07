@@ -126,3 +126,4 @@ tests/                       # Testy pytest (uruchamiane na Windows i Linux z QT
 - Dodano obsługę `Ctrl+S` (`save_project_quick()`) i `Ctrl+Shift+S` (`save_project_as_dialog()`) w globalnym filtrze klawiszy `MainWindow._handle_global_key`, dzięki czemu skrót działa z każdego okna (MainWindow, SequenceWindow, ControlPanel).
 - Dodano automatyczny zapis projektu co 5 minut (`QTimer` + atomowy zapis przez plik `.tmp`, konfigurowalne w `Settings -> Preferences...`): zapisuje do `<projekt>.autosave.prometeus` (lub `~/.prometeus/autosave.prometeus` dla niezapisanego projektu) wyłącznie gdy nastąpiły zmiany.
 - Dodano test `test_global_ctrl_s_and_autosave` w `tests/test_ui_smoke.py`.
+- Podbite do wersji `0.1.2` (`pyproject.toml`, `src/prometeus/__init__.py`, `CITATION.cff`) i wypchnięty tag `v0.1.2` pod automatyczny Release.
