@@ -29,6 +29,19 @@ Prometeus combines:
 
 ---
 
+## Download Prebuilt Binaries (GitHub Releases)
+
+Prebuilt standalone executables for **Windows (`Prometeus.exe`)** and **Linux (`Prometeus-linux-x86_64.tar.gz`)** are built automatically by GitHub Actions (`.github/workflows/release.yml`) and published on the [Releases](https://github.com/ksteczk/Prometeus/releases) page whenever a version tag (`v*`) is pushed:
+
+- **Windows**: Download `Prometeus.exe` and double-click (no Python installation required).
+- **Linux**: Download `Prometeus-linux-x86_64.tar.gz`, extract, and run `./Prometeus`:
+  ```bash
+  tar -xzf Prometeus-linux-x86_64.tar.gz
+  ./Prometeus
+  ```
+
+---
+
 ## Installation & Running from Source
 
 ### Requirements
