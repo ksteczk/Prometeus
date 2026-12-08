@@ -245,13 +245,16 @@ def test_import_spdbv_project_synthetic_and_sample(tmp_path: Path) -> None:
         "SPDBVf    1  1  1  1  1",
         "SPDBVc 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00 0.00 1.00 0.00",
         "SPDBVa    0    1    2    3    4    5    1",
-        "SPDBVi    2 0 1 0 0",
+        "SPDBVi    2 1 0 0 0",
         "SPDBVn    ProtB",
         "END",
     ]
     sp_path = tmp_path / "proj_spdbv.pdb"
     sp_path.write_text("\n".join(layer1 + layer2) + "\n", encoding="utf-8")
 
+    from prometeus.core.io.spdbv_io import is_spdbv_project_file
+
+    assert is_spdbv_project_file(sp_path) is True
     proj = import_spdbv_project(sp_path)
     assert [st.name for st in proj.structures] == ["ProtA", "ProtB"]
     assert proj.structures[0].visible is True
@@ -268,9 +271,61 @@ def test_import_spdbv_project_synthetic_and_sample(tmp_path: Path) -> None:
     reloaded = load_project(saved)
     assert len(reloaded.structures) == 2
 
-    # Also test against the user's real SPDBV file when accessible on Windows
+    # Also test against the user's real SPDBV files when accessible on Windows
     sample_spdbv = Path(r"G:\Mój dysk\Projekt programu 3d\test_spdbv_project.pdb")
     if sample_spdbv.exists():
         real_proj = import_spdbv_project(sample_spdbv)
         assert [st.name for st in real_proj.structures] == ["1GEF", "1HH1", "1OB8"]
         real_proj.alignment.validate_invariants({s.id: s for s in real_proj.structures})
+
+        # Verify File -> Open / Drag & Drop (load_paths) auto-detects SPDBV project instead of merging into 1 PDB
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        try:
+            win.load_paths([sample_spdbv])
+            assert [st.name for st in win.project.structures] == ["1GEF", "1HH1", "1OB8"]
+        finally:
+            win.close()
+            app.processEvents()
+
+    super_spdbv = Path(r"G:\Mój dysk\Projekt programu 3d\super.pdb")
+    if super_spdbv.exists():
+        super_proj = import_spdbv_project(super_spdbv)
+        assert len(super_proj.structures) == 18
+        vis_names = [s.name for s in super_proj.structures if s.visible]
+        assert vis_names == ["1ICE", "Q8IYW2", "7n6g-FAP46"]
+        super_proj.alignment.validate_invariants({s.id: s for s in super_proj.structures})
+        # 4rbm (row index 3) must keep aligned columns (width ~780, not sequential 0..452)
+        rbm_row = super_proj.alignment.rows[3]
+        assert any(c is None for c in rbm_row.cells[:200])
+
+
+def test_default_tiled_window_layout_and_rename_structure() -> None:
+    from tests.conftest import build_synthetic_pdb_text
+    from prometeus.core.io.structure_io import load_structures_from_bytes
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        st = load_structures_from_bytes(build_synthetic_pdb_text().encode(), "orig.pdb")[0]
+        proj.execute(AddStructuresCommand([st]), topic="all")
+        win.show()
+        win.show_satellite_windows()
+        app.processEvents()
+
+        # Sequence window sits below MainWindow; Control Panel sits to the right
+        assert win.sequence_win.y() >= win.y() + win.height()
+        assert win.control_panel.x() >= win.x() + win.width()
+
+        # Undoable structure rename from Control Panel
+        assert win.control_panel.rename_structure(st.id, "Caspase_Ref", prompt=False) is True
+        assert st.name == "Caspase_Ref"
+        assert "Caspase_Ref" in win.control_panel.lbl_res_title.text()
+        proj.undo()
+        assert st.name == "orig"
+        proj.redo()
+        assert st.name == "Caspase_Ref"
+    finally:
+        win.close()
+        app.processEvents()

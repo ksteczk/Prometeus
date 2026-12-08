@@ -63,6 +63,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
     showOnlyRequested = Signal(str)
     showAllRequested = Signal()
     removeStructureRequested = Signal(str)
+    renameStructureRequested = Signal(str)
     colorStructureRequested = Signal(str)
     resetStructureColorRequested = Signal(str)
     figureMaskChanged = Signal()
@@ -396,6 +397,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         if st is None:
             return
         menu = QMenu(self)
+        act_rename = menu.addAction(f"Rename '{st.name}'...")
+        menu.addSeparator()
         act_col = menu.addAction(f"Color Whole '{st.name}'...")
         act_elem = menu.addAction(f"Reset '{st.name}' to Element Colors")
         menu.addSeparator()
@@ -404,7 +407,9 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         menu.addSeparator()
         act_remove = menu.addAction(f"Remove '{st.name}' from Project")
         chosen = menu.exec(global_pos)
-        if chosen == act_col:
+        if chosen == act_rename:
+            self.renameStructureRequested.emit(st.id)
+        elif chosen == act_col:
             self.colorStructureRequested.emit(st.id)
         elif chosen == act_elem:
             self.resetStructureColorRequested.emit(st.id)
@@ -714,6 +719,7 @@ class SequenceWindow(QWidget):
     showOnlyRequested = Signal(str)
     showAllRequested = Signal()
     removeStructureRequested = Signal(str)
+    renameStructureRequested = Signal(str)
     colorStructureRequested = Signal(str)
     resetStructureColorRequested = Signal(str)
     markModeRequested = Signal()
@@ -794,6 +800,7 @@ class SequenceWindow(QWidget):
         self.canvas.showOnlyRequested.connect(self.showOnlyRequested.emit)
         self.canvas.showAllRequested.connect(self.showAllRequested.emit)
         self.canvas.removeStructureRequested.connect(self.removeStructureRequested.emit)
+        self.canvas.renameStructureRequested.connect(self.renameStructureRequested.emit)
         self.canvas.colorStructureRequested.connect(self.colorStructureRequested.emit)
         self.canvas.resetStructureColorRequested.connect(self.resetStructureColorRequested.emit)
         self.canvas.figureMaskChanged.connect(self.figureMaskChanged.emit)

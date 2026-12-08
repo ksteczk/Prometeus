@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMenu,
     QPushButton,
@@ -24,6 +25,7 @@ from prometeus.core.commands import (
     BatchStructureVisibilityCommand,
     ColorResiduesCommand,
     RemoveStructureCommand,
+    RenameStructureCommand,
     StructureVisibilityCommand,
     VisibilityCommand,
 )
@@ -557,6 +559,30 @@ class ControlPanelWindow(QWidget):
         self.project.execute(ColorResiduesCommand(targets, rgb, label), topic="color")
         return True
 
+    def rename_structure(self, structure_id: str, new_name: str | None = None, *, prompt: bool = True) -> bool:
+        """Rename a loaded structure object with Undo/Redo support."""
+        st = self.project.structure_by_id(structure_id)
+        if st is None:
+            return False
+        name = new_name
+        if prompt:
+            entered, ok = QInputDialog.getText(
+                self,
+                "Rename Structure",
+                f"New name for '{st.name}':",
+                text=st.name,
+            )
+            if not ok:
+                return False
+            name = entered
+        if name is None or not name.strip() or name.strip() == st.name:
+            return False
+        self.project.execute(
+            RenameStructureCommand(st.id, name.strip(), f"Rename {st.name}"),
+            topic="all",
+        )
+        return True
+
     def _on_struct_context_menu(self, pos) -> None:
         item = self.struct_table.itemAt(pos)
         if item is None:
@@ -570,6 +596,8 @@ class ControlPanelWindow(QWidget):
         if st is None:
             return
         menu = QMenu(self)
+        act_rename = menu.addAction(f"Rename '{st.name}'...")
+        menu.addSeparator()
         act_col = menu.addAction(f"Color Whole '{st.name}'...")
         act_elem = menu.addAction(f"Reset '{st.name}' to Element Colors")
         menu.addSeparator()
@@ -578,7 +606,9 @@ class ControlPanelWindow(QWidget):
         menu.addSeparator()
         act_rem = menu.addAction(f"Remove '{st.name}'")
         chosen = menu.exec(self.struct_table.viewport().mapToGlobal(pos))
-        if chosen == act_col:
+        if chosen == act_rename:
+            self.rename_structure(sid, prompt=True)
+        elif chosen == act_col:
             self.color_structure(sid, prompt=True)
         elif chosen == act_elem:
             self.color_structure(sid, None, prompt=False)

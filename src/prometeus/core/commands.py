@@ -449,3 +449,29 @@ class DeleteResiduesCommand(Command):
         project.active_structure_id = self._before_active_id
         project.ensure_active_structure()
         project.dirty_structure_ids = None
+
+
+class RenameStructureCommand(Command):
+    """Rename a structure object with Undo/Redo support."""
+
+    def __init__(self, structure_id: str, new_name: str, description: str = "Rename structure") -> None:
+        self.structure_id = structure_id
+        self.new_name = new_name.strip()
+        self.description = description
+        self._old_name: str | None = None
+
+    def redo(self, project: ProjectState) -> None:
+        st = project.structure_by_id(self.structure_id)
+        if st is None or not self.new_name:
+            return
+        if self._old_name is None:
+            self._old_name = st.name
+        st.name = self.new_name
+        project.dirty_structure_ids = set()
+
+    def undo(self, project: ProjectState) -> None:
+        st = project.structure_by_id(self.structure_id)
+        if st is None or self._old_name is None:
+            return
+        st.name = self._old_name
+        project.dirty_structure_ids = set()

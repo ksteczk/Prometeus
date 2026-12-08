@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 from PySide6.QtCore import QEvent, QTimer, Qt, QUrl
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeyEvent, QKeySequence
+from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QStatusBar,
     QToolBar,
     QVBoxLayout,
@@ -41,7 +43,7 @@ from prometeus.core.constants import QUICK_COLORS_1_TO_9, RGB
 from prometeus.core.full_length import match_full_length_sequences, parse_fasta_file
 from prometeus.core.io.docx_export import export_alignment_docx
 from prometeus.core.io.project_io import load_project, save_project
-from prometeus.core.io.spdbv_io import import_spdbv_project
+from prometeus.core.io.spdbv_io import import_spdbv_project, is_spdbv_project_file
 from prometeus.core.io.structure_io import (
     export_all_structures_pdb,
     inspect_structure_file,
@@ -109,6 +111,8 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbar()
         sb = QStatusBar(self)
+        sb.setMinimumWidth(120)
+        sb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         sb.setStyleSheet("QStatusBar { color: #111111; } QStatusBar::item { border: none; }")
         self.setStatusBar(sb)
         self._lbl_hover_info = QLabel("Hover: —", self)
@@ -151,6 +155,9 @@ class MainWindow(QMainWindow):
         self.sequence_win.removeStructureRequested.connect(
             lambda sid: self.project.execute(RemoveStructureCommand(sid), topic="all")
         )
+        self.sequence_win.renameStructureRequested.connect(
+            lambda sid: self.control_panel.rename_structure(sid, prompt=True)
+        )
         self.sequence_win.colorStructureRequested.connect(
             lambda sid: self.control_panel.color_structure(sid, prompt=True)
         )
@@ -183,6 +190,52 @@ class MainWindow(QMainWindow):
     def show_satellite_windows(self) -> None:
         self.sequence_win.show()
         self.control_panel.show()
+        self.arrange_default_layout()
+
+    def arrange_default_layout(self) -> None:
+        """Tile MainWindow (top-left), SequenceWindow (bottom-left), and ControlPanel (right)."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        if avail.width() < 400 or avail.height() < 300:
+            return
+
+        def _frame_extra(win: QWidget) -> tuple[int, int]:
+            fg = win.frameGeometry()
+            g = win.geometry()
+            fw = fg.width() - g.width()
+            fh = fg.height() - g.height()
+            if fw <= 0 and fh <= 0 and sys.platform == "win32":
+                return (16, 39)
+            return (max(0, fw), max(0, fh))
+
+        gap = 6
+        if avail.width() <= 960 or avail.height() <= 680:
+            total_w = avail.width()
+            total_h = avail.height()
+        else:
+            total_w = min(avail.width() - 32, max(1060, min(1380, int(avail.width() * 0.78))))
+            total_h = min(avail.height() - 32, max(720, min(880, int(avail.height() * 0.84))))
+
+        x0 = avail.left() + max(0, (avail.width() - total_w) // 2)
+        y0 = avail.top() + max(0, (avail.height() - total_h) // 2)
+
+        cp_outer_w = max(350, min(420, int(total_w * 0.28)))
+        left_outer_w = max(440, total_w - cp_outer_w - gap)
+        main_outer_h = max(320, int(total_h * 0.62))
+        seq_outer_h = max(200, total_h - main_outer_h - gap)
+
+        def _place(win: QWidget, ox: int, oy: int, ow: int, oh: int) -> None:
+            fw, fh = _frame_extra(win)
+            cw = max(240, ow - fw)
+            ch = max(160, oh - fh)
+            win.resize(cw, ch)
+            win.move(ox, oy)
+
+        _place(self, x0, y0, left_outer_w, main_outer_h)
+        _place(self.sequence_win, x0, y0 + main_outer_h + gap, left_outer_w, seq_outer_h)
+        _place(self.control_panel, x0 + left_outer_w + gap, y0, cp_outer_w, total_h)
 
     # ------------------------------------------------------------------
     # Menus & Toolbar
@@ -322,6 +375,7 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         tb = QToolBar("Quick Controls", self)
         tb.setMovable(False)
+        tb.setMinimumWidth(120)
         self.addToolBar(Qt.TopToolBarArea, tb)
 
         act_open = QAction("Open", self)
@@ -1259,6 +1313,22 @@ class MainWindow(QMainWindow):
             if not lower.endswith(_SUPPORTED_STRUCT_EXTS):
                 continue
 
+            if is_spdbv_project_file(p):
+                if self.project.structures:
+                    reply = QMessageBox.question(
+                        self,
+                        "Swiss-PdbViewer Project Detected",
+                        f"'{p.name}' is a multi-layer Swiss-PdbViewer (SPDBV) project.\n"
+                        "Replace the current project and import all SPDBV layers?",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.Yes,
+                    )
+                    if reply != QMessageBox.Yes:
+                        continue
+                self._import_spdbv_file(p)
+                had_structures = len(self.project.structures) > 0
+                continue
+
             try:
                 insp = inspect_structure_file(p)
             except Exception as exc:
@@ -1372,6 +1442,15 @@ class MainWindow(QMainWindow):
             return
         self._replace_project_state(loaded_proj, path.name, path)
 
+    def _import_spdbv_file(self, path: Path) -> None:
+        try:
+            imported = import_spdbv_project(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import SPDBV Project Failed", str(exc))
+            return
+        self._replace_project_state(imported, f"{path.name} (SPDBV)", None)
+        self.statusBar().showMessage(f"Imported SPDBV project ({len(imported.structures)} layers)", 5000)
+
     def import_spdbv_dialog(self) -> None:
         if self.project.structures:
             QMessageBox.information(
@@ -1388,13 +1467,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        try:
-            imported = import_spdbv_project(Path(path))
-        except Exception as exc:
-            QMessageBox.warning(self, "Import SPDBV Project Failed", str(exc))
-            return
-        self._replace_project_state(imported, f"{Path(path).name} (SPDBV)", None)
-        self.statusBar().showMessage(f"Imported SPDBV project ({len(imported.structures)} layers)", 5000)
+        self._import_spdbv_file(Path(path))
 
     def load_full_length_sequences_dialog(self) -> None:
         if not self.project.structures:
