@@ -39,19 +39,32 @@ class LoadStructureDialog(QDialog):
         self.resize(420, 380)
 
         layout = QVBoxLayout(self)
+        n_prot = sum(1 for ch in inspection.chains if ch.chain_type == "Protein")
+        n_nuc = sum(1 for ch in inspection.chains if ch.chain_type != "Protein")
         info = QLabel(
             f"Format: {inspection.source_format.upper()}  |  "
-            f"Protein chains: {len(inspection.chains)}  |  "
+            f"Protein: {n_prot}  |  DNA/RNA: {n_nuc}  |  "
             f"Ligands: {inspection.ligand_count}  |  Waters: {inspection.water_count}"
         )
         layout.addWidget(info)
 
-        chain_box = QGroupBox("Select polymer chains to load")
+        chain_box = QGroupBox("Select chains to load")
         chain_layout = QVBoxLayout(chain_box)
+        btn_row = QHBoxLayout()
+        self.btn_select_all = QPushButton("Select All")
+        self.btn_select_none = QPushButton("Select None")
+        self.btn_select_all.clicked.connect(lambda: self._set_all_chains_checked(True))
+        self.btn_select_none.clicked.connect(lambda: self._set_all_chains_checked(False))
+        btn_row.addWidget(self.btn_select_all)
+        btn_row.addWidget(self.btn_select_none)
+        btn_row.addStretch(1)
+        chain_layout.addLayout(btn_row)
+
         self.chain_list = QListWidget()
         for ch in inspection.chains:
+            kind_lbl = "Protein" if ch.chain_type == "Protein" else "DNA/RNA"
             item = QListWidgetItem(
-                f"Chain {ch.chain_id}  ({ch.residue_count} residues: {ch.start_seq}..{ch.end_seq})"
+                f"Chain {ch.chain_id}  [{kind_lbl}]  ({ch.residue_count} residues: {ch.start_seq}..{ch.end_seq})"
             )
             item.setData(Qt.UserRole, ch.chain_id)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -80,6 +93,13 @@ class LoadStructureDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _set_all_chains_checked(self, checked: bool) -> None:
+        state = Qt.Checked if checked else Qt.Unchecked
+        for i in range(self.chain_list.count()):
+            item = self.chain_list.item(i)
+            if item is not None:
+                item.setCheckState(state)
 
     def selected_chains(self) -> list[str]:
         out: list[str] = []

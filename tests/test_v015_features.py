@@ -329,3 +329,177 @@ def test_default_tiled_window_layout_and_rename_structure() -> None:
     finally:
         win.close()
         app.processEvents()
+
+
+def test_mmb_reorder_sync_control_panel_and_alignment() -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+    from tests.conftest import build_synthetic_pdb_text
+    from prometeus.core.io.structure_io import load_structures_from_bytes
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        st1 = load_structures_from_bytes(build_synthetic_pdb_text().encode(), "first.pdb")[0]
+        st2 = load_structures_from_bytes(build_synthetic_pdb_text().encode(), "second.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        win.control_panel.refresh()
+        win.sequence_win.refresh()
+        app.processEvents()
+
+        assert [s.name for s in proj.structures] == ["first", "second"]
+        assert [r.structure_id for r in proj.alignment.rows] == [st1.id, st2.id]
+
+        # MMB drag on Control Panel struct_table viewport from row 0 to row 1
+        vp = win.control_panel.struct_table.viewport()
+        y0 = win.control_panel.struct_table.rowViewportPosition(0) + 5
+        y1 = win.control_panel.struct_table.rowViewportPosition(1) + 5
+        assert win.control_panel.eventFilter(
+            vp, QMouseEvent(QEvent.MouseButtonPress, QPointF(20, y0), QPointF(20, y0), Qt.MiddleButton, Qt.MiddleButton, Qt.NoModifier)
+        ) is True
+        assert win.control_panel.eventFilter(
+            vp, QMouseEvent(QEvent.MouseMove, QPointF(20, y1), QPointF(20, y1), Qt.NoButton, Qt.MiddleButton, Qt.NoModifier)
+        ) is True
+        assert win.control_panel.eventFilter(
+            vp, QMouseEvent(QEvent.MouseButtonRelease, QPointF(20, y1), QPointF(20, y1), Qt.MiddleButton, Qt.NoButton, Qt.NoModifier)
+        ) is True
+
+        assert [s.name for s in proj.structures] == ["second", "first"]
+        assert [r.structure_id for r in proj.alignment.rows] == [st2.id, st1.id]
+        assert win.control_panel.struct_table.item(0, 1).text() == "second"
+
+        # Undo restores original order in both lists
+        proj.undo()
+        assert [s.name for s in proj.structures] == ["first", "second"]
+        assert win.control_panel.struct_table.item(0, 1).text() == "first"
+
+        # MMB drag on Sequence Window name gutter reorders both alignment and Control Panel
+        sc = win.sequence_win.canvas
+        m = sc._compute_metrics()
+        ny0 = 8 + m.header_rows * m.line_h + m.line_h * 0.5
+        ny1 = ny0 + m.line_h
+        sc.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, QPointF(20, ny0), QPointF(20, ny0), Qt.MiddleButton, Qt.MiddleButton, Qt.NoModifier))
+        sc.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, QPointF(20, ny1), QPointF(20, ny1), Qt.NoButton, Qt.MiddleButton, Qt.NoModifier))
+        sc.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, QPointF(20, ny1), QPointF(20, ny1), Qt.MiddleButton, Qt.NoButton, Qt.NoModifier))
+        assert [s.name for s in proj.structures] == ["second", "first"]
+        assert win.control_panel.struct_table.item(0, 1).text() == "second"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_non_protein_dna_chains_and_select_all_none(tmp_path: Path) -> None:
+    from prometeus.core.io.structure_io import inspect_structure_file, load_structures_from_inspection
+    from prometeus.ui.dialogs import LoadStructureDialog
+    from tests.conftest import build_synthetic_pdb_text
+
+    # Protein chain A + DNA chain B + HOH
+    prot_lines = [l for l in build_synthetic_pdb_text(num_res_chain_a=4, include_ligand=False).splitlines() if l != "END"]
+    dna_lines = [
+        "ATOM    901  P    DA B   1      12.000   1.000   1.000  1.00 20.00           P",
+        "ATOM    902  C4'  DA B   1      13.500   1.500   1.000  1.00 20.00           C",
+        "ATOM    903  P    DT B   2      15.000   2.000   1.000  1.00 20.00           P",
+        "ATOM    904  C4'  DT B   2      16.500   2.500   1.000  1.00 20.00           C",
+        "TER",
+        "END",
+    ]
+    pdb_path = tmp_path / "prot_dna.pdb"
+    pdb_path.write_text("\n".join(prot_lines + dna_lines) + "\n", encoding="utf-8")
+
+    insp = inspect_structure_file(pdb_path)
+    assert [(c.chain_id, c.chain_type, c.residue_count) for c in insp.chains] == [
+        ("A", "Protein", 4),
+        ("B", "Nucleic", 2),
+    ]
+
+    app = QApplication.instance() or QApplication([])
+    dlg = LoadStructureDialog(insp)
+    try:
+        assert dlg.selected_chains() == ["A", "B"]
+        dlg.btn_select_none.click()
+        assert dlg.selected_chains() == []
+        dlg.btn_select_all.click()
+        assert dlg.selected_chains() == ["A", "B"]
+    finally:
+        dlg.close()
+        app.processEvents()
+
+    # Selecting only chain A excludes DNA chain B cleanly (not added as ligand)
+    only_a = load_structures_from_inspection(insp, selected_chains=["A"], include_ligands=True)
+    assert len(only_a) == 1
+    assert len(only_a[0].ligand_residue_indices) == 0
+
+
+def test_rebuild_missing_sidechains_and_undo() -> None:
+    from prometeus.core.bond_topology import _SIDECHAIN_BONDS
+    from prometeus.core.io.structure_io import load_structures_from_bytes
+
+    lines: list[str] = []
+    atom_id = 1
+    for idx, rname in enumerate(sorted(_SIDECHAIN_BONDS.keys())):
+        if rname == "MSE":
+            continue
+        x0 = idx * 10.0
+        lines.append(f"ATOM  {atom_id:5d}  N   {rname:3s} A{idx+1:4d}    {x0-1.2:8.3f}{0.8:8.3f}{0.0:8.3f}  1.00 20.00           N"); atom_id += 1
+        lines.append(f"ATOM  {atom_id:5d}  CA  {rname:3s} A{idx+1:4d}    {x0:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00 20.00           C"); atom_id += 1
+        lines.append(f"ATOM  {atom_id:5d}  C   {rname:3s} A{idx+1:4d}    {x0+1.2:8.3f}{0.9:8.3f}{0.0:8.3f}  1.00 20.00           C"); atom_id += 1
+        lines.append(f"ATOM  {atom_id:5d}  O   {rname:3s} A{idx+1:4d}    {x0+1.2:8.3f}{2.1:8.3f}{0.0:8.3f}  1.00 20.00           O"); atom_id += 1
+    lines.append("END")
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        st = load_structures_from_bytes("\n".join(lines).encode(), "7evo_E.pdb", default_display="backbone")[0]
+        orig_atoms = len(st.atoms)
+        proj.execute(AddStructuresCommand([st]), topic="all")
+        win.rebuild_sidechains_for_structure(st.id)
+
+        rebuilt = proj.structure_by_id(st.id)
+        assert rebuilt is not None
+        assert len(rebuilt.atoms) == orig_atoms + 87
+        for r in rebuilt.residues:
+            amap = {rebuilt.atoms[i].name: rebuilt.coords_local[i] for i in r.atom_indices}
+            for a1, a2, _ in _SIDECHAIN_BONDS[r.res_name]:
+                if r.res_name == "ILE" and a2 == "CD":
+                    continue
+                d = float(np.linalg.norm(amap[a1] - amap[a2]))
+                assert 1.18 <= d <= 1.95
+            if r.res_name != "GLY":
+                assert rebuilt.residue_states[r.index].show_sidechain is True
+
+        # Undo restores exact original backbone-only structure
+        proj.undo()
+        restored = proj.structure_by_id(st.id)
+        assert restored is not None
+        assert len(restored.atoms) == orig_atoms
+    finally:
+        win.close()
+        app.processEvents()
+
+    # Also verify ICM packer achieves 0 severe inter-residue SC-SC clashes on stripped 1GEF when accessible
+    sample_spdbv = Path(r"G:\Mój dysk\Projekt programu 3d\test_spdbv_project.pdb")
+    if sample_spdbv.exists():
+        from prometeus.core.sidechain_rebuild import rebuild_missing_sidechains
+
+        real_st = import_spdbv_project(sample_spdbv).structures[0]
+        bb_lines = [
+            l
+            for l in real_st.raw_source_bytes.decode().splitlines()
+            if l.startswith(("ATOM  ", "TER", "END"))
+            and (not l.startswith("ATOM  ") or l[12:16].strip() in ("N", "CA", "C", "O"))
+        ]
+        st_bb = load_structures_from_bytes("\n".join(bb_lines).encode(), "1GEF_bb.pdb")[0]
+        reb, n_res, n_at = rebuild_missing_sidechains(st_bb)
+        assert n_res >= 100 and n_at >= 450
+        sc_pts, sc_res = [], []
+        for r in reb.residues:
+            for ai in r.atom_indices:
+                if reb.atoms[ai].name not in ("N", "CA", "C", "O", "CB"):
+                    sc_pts.append(reb.coords_local[ai])
+                    sc_res.append(r.index)
+        pts = np.asarray(sc_pts)
+        res_arr = np.asarray(sc_res)
+        dmat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+        assert int(np.sum((dmat < 2.2) & (res_arr[:, None] != res_arr[None, :]))) == 0

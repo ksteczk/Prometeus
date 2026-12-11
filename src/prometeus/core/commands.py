@@ -475,3 +475,45 @@ class RenameStructureCommand(Command):
             return
         st.name = self._old_name
         project.dirty_structure_ids = set()
+
+
+class RebuildSidechainsCommand(Command):
+    """Rebuild missing heavy sidechain atoms on a protein structure (Undo/Redo supported)."""
+
+    def __init__(self, structure_id: str, description: str = "Rebuild missing sidechains") -> None:
+        self.structure_id = structure_id
+        self.description = description
+        self._old_struct: ProteinStructure | None = None
+        self._new_struct: ProteinStructure | None = None
+        self.rebuilt_residues_count: int = 0
+        self.added_atoms_count: int = 0
+
+    def redo(self, project: ProjectState) -> None:
+        from prometeus.core.sidechain_rebuild import rebuild_missing_sidechains
+
+        if self._old_struct is None:
+            st = project.structure_by_id(self.structure_id)
+            if st is None:
+                return
+            self._old_struct = st
+            rebuilt, n_res, n_atoms = rebuild_missing_sidechains(st)
+            self._new_struct = rebuilt
+            self.rebuilt_residues_count = n_res
+            self.added_atoms_count = n_atoms
+
+        if self._new_struct is None or self.added_atoms_count == 0:
+            return
+        for i, s in enumerate(project.structures):
+            if s.id == self.structure_id:
+                project.structures[i] = self._new_struct
+                break
+        project.dirty_structure_ids = {self.structure_id}
+
+    def undo(self, project: ProjectState) -> None:
+        if self._old_struct is None or self.added_atoms_count == 0:
+            return
+        for i, s in enumerate(project.structures):
+            if s.id == self.structure_id:
+                project.structures[i] = self._old_struct
+                break
+        project.dirty_structure_ids = {self.structure_id}

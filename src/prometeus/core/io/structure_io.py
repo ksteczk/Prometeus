@@ -24,12 +24,13 @@ from prometeus.core.structure import Atom, ProteinStructure, Residue, ResidueSta
 
 @dataclass(frozen=True, slots=True)
 class ChainSummary:
-    """Summary of one polymer protein chain inside a structure file."""
+    """Summary of one polymer chain inside a structure file."""
 
     chain_id: str
     residue_count: int
     start_seq: str
     end_seq: str
+    chain_type: str = "Protein"  # "Protein" | "Nucleic"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,14 @@ def _parse_gemmi_structure_bytes(raw_bytes: bytes, filename: str) -> tuple[gemmi
     return st, fmt
 
 
+_NUCLEIC_RESIDUES: frozenset[str] = frozenset({
+    "DA", "DT", "DG", "DC", "DI", "DU",
+    "A", "T", "G", "C", "U", "I",
+    "ADE", "THY", "GUA", "CYT", "URA",
+    "PSU", "OMG", "OMC", "5MC", "5MU", "7MG", "1MA", "2MG", "M2G", "H2U",
+})
+
+
 def _is_protein_residue(res: gemmi.Residue) -> bool:
     rname = res.name.strip().upper()
     if rname in STANDARD_PROTEIN_RESIDUES:
@@ -79,6 +88,19 @@ def _is_protein_residue(res: gemmi.Residue) -> bool:
         has_n = res.find_atom("N", "*") is not None
         has_c = res.find_atom("C", "*") is not None
         return has_ca and (has_n or has_c)
+    return False
+
+
+def _is_nucleic_residue(res: gemmi.Residue) -> bool:
+    rname = res.name.strip().upper()
+    if rname in WATER_RESIDUE_NAMES or rname in STANDARD_PROTEIN_RESIDUES:
+        return False
+    if rname in _NUCLEIC_RESIDUES:
+        return True
+    if res.entity_type == gemmi.EntityType.Polymer:
+        has_sugar = res.find_atom("C4'", "*") is not None or res.find_atom("C3'", "*") is not None
+        has_phos = res.find_atom("P", "*") is not None or res.find_atom("O3'", "*") is not None
+        return has_sugar and (has_phos or res.find_atom("C1'", "*") is not None)
     return False
 
 
@@ -159,12 +181,20 @@ def inspect_structure_file(path: str | Path) -> FileInspection:
         first_prot: gemmi.Residue | None = None
         last_prot: gemmi.Residue | None = None
         prot_count = 0
+        first_nuc: gemmi.Residue | None = None
+        last_nuc: gemmi.Residue | None = None
+        nuc_count = 0
         for r in ch:
             if _is_protein_residue(r):
                 if first_prot is None:
                     first_prot = r
                 last_prot = r
                 prot_count += 1
+            elif _is_nucleic_residue(r):
+                if first_nuc is None:
+                    first_nuc = r
+                last_nuc = r
+                nuc_count += 1
             else:
                 rname = r.name.strip().upper()
                 if rname in WATER_RESIDUE_NAMES or r.is_water():
@@ -174,7 +204,11 @@ def inspect_structure_file(path: str | Path) -> FileInspection:
         if prot_count > 0 and first_prot is not None and last_prot is not None:
             s0 = f"{first_prot.seqid.num}{str(first_prot.seqid.icode).strip()}"
             s1 = f"{last_prot.seqid.num}{str(last_prot.seqid.icode).strip()}"
-            chains.append(ChainSummary(ch.name, prot_count, s0, s1))
+            chains.append(ChainSummary(ch.name, prot_count, s0, s1, chain_type="Protein"))
+        elif nuc_count > 0 and first_nuc is not None and last_nuc is not None:
+            s0 = f"{first_nuc.seqid.num}{str(first_nuc.seqid.icode).strip()}"
+            s1 = f"{last_nuc.seqid.num}{str(last_nuc.seqid.icode).strip()}"
+            chains.append(ChainSummary(ch.name, nuc_count, s0, s1, chain_type="Nucleic"))
 
     return FileInspection(
         path=file_path,
@@ -732,16 +766,25 @@ def _load_from_gemmi_structure(
             stem = stem[: -len(ext)]
             break
 
-    protein_chains = [ch for ch in model if any(_is_protein_residue(r) for r in ch)]
+    polymer_chains = [
+        ch
+        for ch in model
+        if any(_is_protein_residue(r) or _is_nucleic_residue(r) for r in ch)
+    ]
     if selected_chains is None:
-        chosen_chains = protein_chains
+        chosen_chains = polymer_chains
     else:
         wanted = set(selected_chains)
-        chosen_chains = [ch for ch in protein_chains if ch.name in wanted]
+        chosen_chains = [ch for ch in polymer_chains if ch.name in wanted]
 
     chosen_names = {ch.name for ch in chosen_chains}
-    # Chains without polymer residues (e.g. standalone ligand chains) attach to first structure
-    pure_ligand_chains = [ch for ch in model if ch.name not in chosen_names and not any(_is_protein_residue(r) for r in ch)]
+    # Chains without polymer residues (e.g. standalone small-ligand chains) attach to first structure
+    pure_ligand_chains = [
+        ch
+        for ch in model
+        if ch.name not in chosen_names
+        and not any(_is_protein_residue(r) or _is_nucleic_residue(r) for r in ch)
+    ]
 
     if not chosen_chains:
         # File contains only ligands / non-polymer molecules

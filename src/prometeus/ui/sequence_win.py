@@ -66,6 +66,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
     renameStructureRequested = Signal(str)
     colorStructureRequested = Signal(str)
     resetStructureColorRequested = Signal(str)
+    rebuildSidechainsRequested = Signal(str)
     figureMaskChanged = Signal()
 
     def __init__(self, project: ProjectState, parent=None) -> None:
@@ -402,6 +403,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         act_col = menu.addAction(f"Color Whole '{st.name}'...")
         act_elem = menu.addAction(f"Reset '{st.name}' to Element Colors")
         menu.addSeparator()
+        act_rebuild = menu.addAction(f"Rebuild Missing Sidechains in '{st.name}'")
+        menu.addSeparator()
         act_only = menu.addAction(f"Show Only '{st.name}'")
         act_all = menu.addAction("Show All Structures")
         menu.addSeparator()
@@ -413,6 +416,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             self.colorStructureRequested.emit(st.id)
         elif chosen == act_elem:
             self.resetStructureColorRequested.emit(st.id)
+        elif chosen == act_rebuild:
+            self.rebuildSidechainsRequested.emit(st.id)
         elif chosen == act_only:
             self.showOnlyRequested.emit(st.id)
         elif chosen == act_all:
@@ -546,7 +551,10 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             event.accept()
             return
 
-        if region == "name" and event.button() == Qt.LeftButton:
+        if region == "name" and (
+            event.button() == Qt.MiddleButton
+            or (event.button() == Qt.LeftButton and self.project.mode != InteractionMode.SUPERPOSE)
+        ):
             self._drag_kind = "reorder"
             self._drag_row = row_idx
             self._reorder_target_row = row_idx
@@ -687,7 +695,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             target = self._reorder_target_row
             self._reorder_target_row = -1
             if 0 <= target < len(self.project.alignment.rows) and target != self._drag_row:
-                self.project.execute(ReorderStructuresCommand(self._drag_row, target), topic="alignment")
+                self.project.execute(ReorderStructuresCommand(self._drag_row, target), topic="order")
             else:
                 self.viewport().update()
             event.accept()
@@ -722,6 +730,7 @@ class SequenceWindow(QWidget):
     renameStructureRequested = Signal(str)
     colorStructureRequested = Signal(str)
     resetStructureColorRequested = Signal(str)
+    rebuildSidechainsRequested = Signal(str)
     markModeRequested = Signal()
     figureModeRequested = Signal()
     fitBySelectionRequested = Signal()
@@ -803,6 +812,7 @@ class SequenceWindow(QWidget):
         self.canvas.renameStructureRequested.connect(self.renameStructureRequested.emit)
         self.canvas.colorStructureRequested.connect(self.colorStructureRequested.emit)
         self.canvas.resetStructureColorRequested.connect(self.resetStructureColorRequested.emit)
+        self.canvas.rebuildSidechainsRequested.connect(self.rebuildSidechainsRequested.emit)
         self.canvas.figureMaskChanged.connect(self.figureMaskChanged.emit)
         root.addWidget(self.canvas, 1)
 

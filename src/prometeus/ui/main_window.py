@@ -35,6 +35,7 @@ from prometeus.core.commands import (
     BatchSuperposeCommand,
     ColorResiduesCommand,
     DeleteResiduesCommand,
+    RebuildSidechainsCommand,
     RemoveStructureCommand,
     SuperposeCommand,
     VisibilityCommand,
@@ -164,6 +165,7 @@ class MainWindow(QMainWindow):
         self.sequence_win.resetStructureColorRequested.connect(
             lambda sid: self.control_panel.color_structure(sid, None, prompt=False)
         )
+        self.sequence_win.rebuildSidechainsRequested.connect(self.rebuild_sidechains_for_structure)
         self.sequence_win.markModeRequested.connect(self._enter_mark_mode)
         self.sequence_win.figureModeRequested.connect(self._enter_figure_mode)
         self.sequence_win.fitBySelectionRequested.connect(self.fit_by_selection)
@@ -172,6 +174,7 @@ class MainWindow(QMainWindow):
         self.control_panel.resetPivotRequested.connect(self.canvas.reset_pivot_to_center_of_mass)
         self.control_panel.fitViewRequested.connect(self.canvas.fit_view)
         self.control_panel.fitBySelectionRequested.connect(self.fit_by_selection)
+        self.control_panel.rebuildSidechainsRequested.connect(self.rebuild_sidechains_for_structure)
 
         # Global one-hand shortcut filter across all 3 windows
         app = QApplication.instance()
@@ -312,6 +315,10 @@ class MainWindow(QMainWindow):
         act_col_struct.triggered.connect(self.color_active_structure_dialog)
         act_reset_struct = m_edit.addAction("Reset Active Structure to Element Colors")
         act_reset_struct.triggered.connect(self.reset_active_structure_color)
+
+        m_edit.addSeparator()
+        act_rebuild_sc = m_edit.addAction("Rebuild Missing Sidechains (Active Structure)")
+        act_rebuild_sc.triggered.connect(self.rebuild_active_sidechains)
 
         m_view = mb.addMenu("&View")
         act_fit = m_view.addAction("Fit All Visible Structures")
@@ -709,6 +716,30 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Reset '{st.name}' to Element colors{self._color_scheme_note()}",
                 4000,
+            )
+
+    def rebuild_active_sidechains(self) -> None:
+        sid = self.project.active_structure_id or (
+            self.project.structures[0].id if self.project.structures else None
+        )
+        if not sid:
+            self.statusBar().showMessage("No structures loaded", 3000)
+            return
+        self.rebuild_sidechains_for_structure(sid)
+
+    def rebuild_sidechains_for_structure(self, structure_id: str) -> None:
+        st = self.project.structure_by_id(structure_id)
+        if st is None:
+            return
+        cmd = RebuildSidechainsCommand(structure_id, f"Rebuild sidechains in {st.name}")
+        self.project.execute(cmd, topic="all")
+        if cmd.added_atoms_count == 0:
+            self.statusBar().showMessage(f"All heavy sidechain atoms are already present in '{st.name}'", 4000)
+        else:
+            self.statusBar().showMessage(
+                f"Rebuilt missing sidechains in '{st.name}': {cmd.rebuilt_residues_count} residue(s), "
+                f"+{cmd.added_atoms_count} atoms — Ctrl+Z to undo",
+                6000,
             )
 
     def _set_active_color(self, col: RGB | None) -> None:
@@ -1652,7 +1683,7 @@ class MainWindow(QMainWindow):
         self.act_undo.setEnabled(self.project.undo_stack.can_undo)
         self.act_redo.setEnabled(self.project.undo_stack.can_redo)
         self.act_import_spdbv.setEnabled(len(self.project.structures) == 0)
-        if topic in ("all", "color", "display", "transform", "alignment"):
+        if topic in ("all", "color", "display", "transform", "alignment", "order"):
             self._dirty_since_autosave = True
         self._update_status_indicators()
 
@@ -1675,6 +1706,11 @@ class MainWindow(QMainWindow):
 
         if topic == "alignment":
             self.sequence_win.refresh()
+            return
+
+        if topic == "order":
+            self.sequence_win.refresh()
+            self.control_panel.refresh()
             return
 
         if topic == "display":

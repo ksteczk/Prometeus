@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,6 +26,7 @@ from prometeus.core.commands import (
     ColorResiduesCommand,
     RemoveStructureCommand,
     RenameStructureCommand,
+    ReorderStructuresCommand,
     StructureVisibilityCommand,
     VisibilityCommand,
 )
@@ -65,6 +66,7 @@ class ControlPanelWindow(QWidget):
     resetPivotRequested = Signal()
     fitViewRequested = Signal()
     fitBySelectionRequested = Signal()
+    rebuildSidechainsRequested = Signal(str)
 
     def __init__(self, project: ProjectState, parent=None) -> None:
         super().__init__(parent)
@@ -77,6 +79,7 @@ class ControlPanelWindow(QWidget):
         self._drag_paint_state: bool | None = None
         self._mark_drag_start_row: int | None = None
         self._mark_base_selection: set[tuple[str, int]] = set()
+        self._struct_reorder_from_row: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -124,7 +127,7 @@ class ControlPanelWindow(QWidget):
         sl = QVBoxLayout(struct_box)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(3)
-        lbl_s = QLabel("Structures (click row to inspect; right-click for menu)")
+        lbl_s = QLabel("Structures (click row; MMB drag: reorder; RMB: menu)")
         lbl_s.setStyleSheet("font-weight: bold;")
         sl.addWidget(lbl_s)
 
@@ -135,6 +138,7 @@ class ControlPanelWindow(QWidget):
         self.struct_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.struct_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.struct_table.customContextMenuRequested.connect(self._on_struct_context_menu)
+        self.struct_table.viewport().installEventFilter(self)
         hdr = self.struct_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.Fixed)
         self.struct_table.setColumnWidth(0, 30)
@@ -203,6 +207,43 @@ class ControlPanelWindow(QWidget):
         ll.addWidget(self.lig_table)
 
         splitter.setSizes([160, 400, 130])
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.struct_table.viewport():
+            etype = event.type()
+            if etype == QEvent.MouseButtonPress and event.button() == Qt.MiddleButton:
+                row = self.struct_table.rowAt(int(event.position().y()))
+                if 0 <= row < len(self.project.structures):
+                    self._struct_reorder_from_row = row
+                    self.struct_table.selectRow(row)
+                    self.struct_table.viewport().setCursor(Qt.SizeVerCursor)
+                    return True
+            elif etype == QEvent.MouseMove and self._struct_reorder_from_row is not None:
+                n = self.struct_table.rowCount()
+                if n > 0:
+                    y = int(event.position().y())
+                    row = self.struct_table.rowAt(y)
+                    if row < 0:
+                        row = 0 if y < 0 else n - 1
+                    self.struct_table.selectRow(row)
+                return True
+            elif etype == QEvent.MouseButtonRelease and event.button() == Qt.MiddleButton and self._struct_reorder_from_row is not None:
+                src = self._struct_reorder_from_row
+                self._struct_reorder_from_row = None
+                self.struct_table.viewport().unsetCursor()
+                n = len(self.project.structures)
+                if n > 1:
+                    y = int(event.position().y())
+                    dst = self.struct_table.rowAt(y)
+                    if dst < 0:
+                        dst = 0 if y < 0 else n - 1
+                    if 0 <= dst < n and dst != src:
+                        self.project.execute(
+                            ReorderStructuresCommand(src, dst, "Reorder structures"),
+                            topic="order",
+                        )
+                return True
+        return super().eventFilter(watched, event)
 
     def _active_structure(self) -> ProteinStructure | None:
         if self.project.active_structure_id:
@@ -601,6 +642,8 @@ class ControlPanelWindow(QWidget):
         act_col = menu.addAction(f"Color Whole '{st.name}'...")
         act_elem = menu.addAction(f"Reset '{st.name}' to Element Colors")
         menu.addSeparator()
+        act_rebuild = menu.addAction(f"Rebuild Missing Sidechains in '{st.name}'")
+        menu.addSeparator()
         act_only = menu.addAction(f"Show Only '{st.name}'")
         act_all = menu.addAction("Show All Structures")
         menu.addSeparator()
@@ -612,6 +655,8 @@ class ControlPanelWindow(QWidget):
             self.color_structure(sid, prompt=True)
         elif chosen == act_elem:
             self.color_structure(sid, None, prompt=False)
+        elif chosen == act_rebuild:
+            self.rebuildSidechainsRequested.emit(sid)
         elif chosen == act_only:
             self.show_only_active(sid)
         elif chosen == act_all:
