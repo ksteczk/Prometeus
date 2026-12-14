@@ -51,10 +51,10 @@ from prometeus.core.io.structure_io import (
     load_structures_from_inspection,
 )
 from prometeus.core.project import InteractionMode, ProjectState
-from prometeus.core.superposition import kabsch_superpose, tmalign_superpose
+from prometeus.core.superposition import improve_fit_superpose, kabsch_superpose, tmalign_superpose
 from prometeus.render.gl_canvas import MolCanvasWidget
 from prometeus.ui.control_panel import ControlPanelWindow
-from prometeus.ui.dialogs import ExportDocxDialog, LoadStructureDialog, PreferencesDialog
+from prometeus.ui.dialogs import ExportDocxDialog, ImproveFitDialog, LoadStructureDialog, PreferencesDialog
 from prometeus.ui.popups import ColorMatrixPopup, DisplayModePopup
 from prometeus.ui.sequence_win import SequenceWindow
 from prometeus.ui.splash import load_clean_splash_pixmap
@@ -72,6 +72,8 @@ class MainWindow(QMainWindow):
         self._active_popup: QWidget | None = None
         self._pending_dirty_struct_ids: set[str] | None = None
         self._dirty_since_autosave: bool = False
+        self._last_superposed_pair: tuple[str, str] | None = None
+        self._improve_fit_opts: tuple[str, str, float, bool] = ("HE", "3d_dp", 3.5, False)
 
         self.setWindowTitle(f"Prometeus {__version__} — 3D Structural Alignment")
         self.resize(1120, 780)
@@ -356,6 +358,9 @@ class MainWindow(QMainWindow):
         act_sup_apply.triggered.connect(self._apply_manual_kabsch)
         act_sup_auto = m_sup.addAction("Prepare Auto TM-align [a]")
         act_sup_auto.triggered.connect(self._arm_auto_tmalign)
+        act_improve = m_sup.addAction("Improve Fit...")
+        act_improve.setShortcut(QKeySequence("Ctrl+I"))
+        act_improve.triggered.connect(self.improve_fit_dialog)
         m_sup.addSeparator()
         act_mark_mode = m_sup.addAction("Mark Selection Mode [m]")
         act_mark_mode.triggered.connect(self._enter_mark_mode)
@@ -528,6 +533,10 @@ class MainWindow(QMainWindow):
                 return True
             if key == Qt.Key_Y:
                 self.project.redo()
+                return True
+            if key == Qt.Key_I:
+                if not event.isAutoRepeat():
+                    self.improve_fit_dialog()
                 return True
             return False
 
@@ -945,6 +954,7 @@ class MainWindow(QMainWindow):
             return
 
         self.project.execute(BatchSuperposeCommand(transforms, "Fit by selection"), topic="transform")
+        self._last_superposed_pair = (transforms[-1][0], ref_st.id)
         avg_rmsd = sum(rmsds) / len(rmsds)
         extra = f" (skipped: {', '.join(skipped)})" if skipped else ""
         self.statusBar().showMessage(
@@ -1227,6 +1237,7 @@ class MainWindow(QMainWindow):
         mobile_st.transform = old_tf
 
         self.project.execute(SuperposeCommand(mobile_st.id, old_tf, new_tf, "Manual Kabsch superposition"), topic="transform")
+        self._last_superposed_pair = (mobile_st.id, target_id)
         self.statusBar().showMessage(f"Superposed {mobile_st.name} (pair RMSD: {res.rmsd:.3f} Å)", 6000)
         self._exit_to_navigate()
 
@@ -1283,6 +1294,7 @@ class MainWindow(QMainWindow):
         mobile_st.transform = old_tf
 
         self.project.execute(SuperposeCommand(mobile_st.id, old_tf, new_tf, f"TM-align {mobile_st.name}"), topic="transform")
+        self._last_superposed_pair = (mobile_id, target_id)
 
         tm = res.tm_score_mobile or 0.0
         self.project.superpose.last_tm_result = {
@@ -1317,6 +1329,143 @@ class MainWindow(QMainWindow):
         if after != before:
             self.project.execute(AlignmentSnapshotCommand(before, after, "Apply TM-align to sequence"), topic="alignment")
         self.tm_banner.setVisible(False)
+
+    def _resolve_improve_fit_pair(self) -> tuple[str, str] | None:
+        """Choose default (mobile_id, target_id) for Improve Fit.
+
+        In 's' mode: picks the non-reference structure in the selected pair onto the reference (*).
+        Otherwise: picks the most recently superposed (mobile, target) pair if still loaded,
+        falling back to another loaded structure onto the active (*) reference.
+        """
+        if len(self.project.structures) < 2:
+            return None
+        sup = self.project.superpose
+        if (
+            self.project.mode == InteractionMode.SUPERPOSE
+            and sup.struct1_id is not None
+            and sup.struct2_id is not None
+            and self.project.structure_by_id(sup.struct1_id) is not None
+            and self.project.structure_by_id(sup.struct2_id) is not None
+        ):
+            ref_id = self.project.active_structure_id
+            if ref_id == sup.struct2_id:
+                return (sup.struct1_id, sup.struct2_id)
+            if ref_id == sup.struct1_id:
+                return (sup.struct2_id, sup.struct1_id)
+            return (sup.struct2_id, sup.struct1_id)
+
+        if self._last_superposed_pair is not None:
+            mob_id, tgt_id = self._last_superposed_pair
+            if (
+                mob_id != tgt_id
+                and self.project.structure_by_id(mob_id) is not None
+                and self.project.structure_by_id(tgt_id) is not None
+            ):
+                return (mob_id, tgt_id)
+
+        tgt_id = self.project.active_structure_id or self.project.structures[0].id
+        for s in self.project.structures:
+            if s.id != tgt_id and s.visible:
+                return (s.id, tgt_id)
+        for s in self.project.structures:
+            if s.id != tgt_id:
+                return (s.id, tgt_id)
+        return None
+
+    def improve_fit_dialog(self) -> None:
+        pair = self._resolve_improve_fit_pair()
+        if pair is None:
+            self.statusBar().showMessage("Load at least 2 structures to run Improve Fit [Ctrl+I]", 4000)
+            return
+        mob_id, tgt_id = pair
+        ss_f, mode_s, cut_s, upd_s = self._improve_fit_opts
+        dlg = ImproveFitDialog(
+            self.project,
+            mob_id,
+            tgt_id,
+            default_ss_filter=ss_f,
+            default_mode=mode_s,
+            default_cutoff=cut_s,
+            default_update_alignment=upd_s,
+            parent=self,
+        )
+        if dlg.exec() != ImproveFitDialog.Accepted:
+            return
+        if dlg.mobile_id == dlg.target_id:
+            self.statusBar().showMessage("Mobile and Reference structures must be different", 4000)
+            return
+        self._improve_fit_opts = (dlg.ss_filter, dlg.pairing_mode, dlg.cutoff, dlg.update_alignment)
+        self.run_improve_fit(
+            dlg.mobile_id,
+            dlg.target_id,
+            ss_filter=dlg.ss_filter,
+            mode=dlg.pairing_mode,
+            cutoff=dlg.cutoff,
+            update_alignment=dlg.update_alignment,
+        )
+
+    def run_improve_fit(
+        self,
+        mobile_id: str,
+        target_id: str,
+        *,
+        ss_filter: str = "HE",
+        mode: str = "3d_dp",
+        cutoff: float = 3.5,
+        update_alignment: bool = False,
+    ) -> bool:
+        mobile_st = self.project.structure_by_id(mobile_id)
+        target_st = self.project.structure_by_id(target_id)
+        if mobile_st is None or target_st is None or mobile_id == target_id:
+            return False
+        try:
+            res = improve_fit_superpose(
+                mobile_st,
+                target_st,
+                ss_filter=ss_filter,
+                mode=mode,
+                alignment=self.project.alignment,
+                cutoff=cutoff,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Improve Fit Failed", str(exc))
+            return False
+
+        old_tf = mobile_st.transform.copy()
+        mobile_st.apply_rigid_transform(res.rotation, res.translation)
+        new_tf = mobile_st.transform.copy()
+        mobile_st.transform = old_tf
+
+        ss_labels = {"HE": "H+E", "E": "β-Strands", "H": "α-Helices", "ALL": "All"}
+        lbl_ss = ss_labels.get(ss_filter, ss_filter)
+        self.project.execute(
+            SuperposeCommand(mobile_st.id, old_tf, new_tf, f"Improve Fit ({lbl_ss}) {mobile_st.name}"),
+            topic="transform",
+        )
+        self._last_superposed_pair = (mobile_id, target_id)
+
+        if update_alignment and res.aligned_mobile_cells is not None and res.aligned_target_cells is not None:
+            before = self.project.alignment.to_snapshot()
+            self.project.alignment.apply_pairwise_alignment(
+                mobile_id,
+                target_id,
+                res.aligned_mobile_cells,
+                res.aligned_target_cells,
+            )
+            after = self.project.alignment.to_snapshot()
+            self.project.alignment.restore_snapshot(before)
+            if after != before:
+                self.project.execute(
+                    AlignmentSnapshotCommand(before, after, f"Improve Fit alignment ({lbl_ss})"),
+                    topic="alignment",
+                )
+
+        self.statusBar().showMessage(
+            f"Improve Fit [{lbl_ss}]: {mobile_st.name} → {target_st.name} | "
+            f"{res.num_pairs} pairs | RMSD {res.initial_rmsd:.3f} Å → {res.rmsd:.3f} Å ({res.iterations} iters)",
+            6000,
+        )
+        return True
 
     # ------------------------------------------------------------------
     # File Opening, Drag & Drop, Project Save/Load, FASTA Export
@@ -1436,6 +1585,7 @@ class MainWindow(QMainWindow):
         self.project.active_structure_id = None
         self.project.mode = InteractionMode.NAVIGATE
         self.current_project_path = None
+        self._last_superposed_pair = None
         self.tm_banner.setVisible(False)
         self.setWindowTitle(f"Prometeus {__version__} — 3D Structural Alignment")
         self.canvas.fit_view()
@@ -1448,6 +1598,7 @@ class MainWindow(QMainWindow):
         self.project.alignment = loaded_proj.alignment
         self.project.preferences = loaded_proj.preferences
         self.project.active_structure_id = loaded_proj.active_structure_id
+        self._last_superposed_pair = None
         self.project.selected_residues.clear()
         self.project.undo_stack.clear()
         self.project.superpose.reset()

@@ -347,3 +347,104 @@ class ExportDocxDialog(QDialog):
             landscape=self.chk_landscape.isChecked(),
             font_size_pt=float(self.spin_font_pt.value()),
         )
+
+
+class ImproveFitDialog(QDialog):
+    """Dialog for iterative SPDBV-style core refinement after rough/TM-align superposition."""
+
+    def __init__(
+        self,
+        project: ProjectState,
+        default_mobile_id: str,
+        default_target_id: str,
+        *,
+        default_ss_filter: str = "HE",
+        default_mode: str = "3d_dp",
+        default_cutoff: float = 3.5,
+        default_update_alignment: bool = False,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Improve Fit — Iterative Core Refinement [Ctrl+I]")
+        self.resize(470, 340)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+
+        self.combo_mobile = QComboBox()
+        self.combo_target = QComboBox()
+        for st in project.structures:
+            self.combo_mobile.addItem(st.name, st.id)
+            self.combo_target.addItem(st.name, st.id)
+        if (idx_m := self.combo_mobile.findData(default_mobile_id)) >= 0:
+            self.combo_mobile.setCurrentIndex(idx_m)
+        if (idx_t := self.combo_target.findData(default_target_id)) >= 0:
+            self.combo_target.setCurrentIndex(idx_t)
+        form.addRow("Structure to move (Mobile):", self.combo_mobile)
+        form.addRow("Reference structure (Target):", self.combo_target)
+
+        self.combo_ss = QComboBox()
+        self.combo_ss.addItem("α-Helices + β-Strands (H + E)", "HE")
+        self.combo_ss.addItem("β-Strands only (E)", "E")
+        self.combo_ss.addItem("α-Helices only (H)", "H")
+        self.combo_ss.addItem("All residues (H + E + Coil)", "ALL")
+        if (idx_ss := self.combo_ss.findData(default_ss_filter)) >= 0:
+            self.combo_ss.setCurrentIndex(idx_ss)
+        form.addRow("Optimize fit on:", self.combo_ss)
+
+        mode_box = QGroupBox("Residue pairing method")
+        mode_layout = QVBoxLayout(mode_box)
+        self.radio_3d_dp = QRadioButton("3D proximity DP (SPDBV-style: re-pairs closest Cα preserving sequence order)")
+        self.radio_alignment = QRadioButton("Current Sequence Alignment (uses paired columns & prunes loops > cutoff)")
+        if default_mode == "alignment":
+            self.radio_alignment.setChecked(True)
+        else:
+            self.radio_3d_dp.setChecked(True)
+        mode_layout.addWidget(self.radio_3d_dp)
+        mode_layout.addWidget(self.radio_alignment)
+        layout.addWidget(mode_box)
+
+        form2 = QFormLayout()
+        layout.addLayout(form2)
+        self.spin_cutoff = QDoubleSpinBox()
+        self.spin_cutoff.setRange(1.5, 10.0)
+        self.spin_cutoff.setSingleStep(0.5)
+        self.spin_cutoff.setSuffix(" Å")
+        self.spin_cutoff.setValue(float(default_cutoff))
+        form2.addRow("Pair distance cutoff:", self.spin_cutoff)
+
+        self.chk_update_aln = QCheckBox("Update Sequence Alignment with refined 3D pairs (for 3D proximity DP)")
+        self.chk_update_aln.setChecked(default_update_alignment)
+        self.radio_3d_dp.toggled.connect(self.chk_update_aln.setEnabled)
+        self.chk_update_aln.setEnabled(self.radio_3d_dp.isChecked())
+        layout.addWidget(self.chk_update_aln)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @property
+    def mobile_id(self) -> str:
+        return str(self.combo_mobile.currentData())
+
+    @property
+    def target_id(self) -> str:
+        return str(self.combo_target.currentData())
+
+    @property
+    def ss_filter(self) -> str:
+        return str(self.combo_ss.currentData())
+
+    @property
+    def pairing_mode(self) -> str:
+        return "alignment" if self.radio_alignment.isChecked() else "3d_dp"
+
+    @property
+    def cutoff(self) -> float:
+        return float(self.spin_cutoff.value())
+
+    @property
+    def update_alignment(self) -> bool:
+        return self.chk_update_aln.isChecked() and self.pairing_mode == "3d_dp"

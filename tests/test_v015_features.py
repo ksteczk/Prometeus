@@ -503,3 +503,87 @@ def test_rebuild_missing_sidechains_and_undo() -> None:
         res_arr = np.asarray(sc_res)
         dmat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
         assert int(np.sum((dmat < 2.2) & (res_arr[:, None] != res_arr[None, :]))) == 0
+
+
+def test_improve_fit_ss_filters_modes_and_ctrl_i_pair_selection(monkeypatch) -> None:
+    import math
+    from PySide6.QtGui import QKeyEvent
+    from prometeus.core.alignment import AlignmentRow
+    from prometeus.core.io.structure_io import load_structures_from_bytes
+    from prometeus.core.superposition import improve_fit_superpose
+    from prometeus.ui.dialogs import ImproveFitDialog
+    from tests.conftest import build_synthetic_pdb_text
+
+    # 10-residue structure: 0..4 are Helices ('H'), 5..9 are Strands ('E')
+    pdb_txt = build_synthetic_pdb_text(num_res_chain_a=10, include_ligand=False)
+    st1 = load_structures_from_bytes(pdb_txt.encode(), "ref.pdb")[0]
+    st2 = load_structures_from_bytes(pdb_txt.encode(), "mob.pdb")[0]
+    for r_i in range(5):
+        st1.residues[r_i].sec_struct = "H"
+        st2.residues[r_i].sec_struct = "H"
+    for r_i in range(5, 10):
+        st1.residues[r_i].sec_struct = "E"
+        st2.residues[r_i].sec_struct = "E"
+
+    # Perturb st2 slightly by a known rigid rotation + translation, plus shift strands (5..9) by 4.5 A
+    ang = math.radians(12.0)
+    rot_m = np.array(
+        [[math.cos(ang), -math.sin(ang), 0.0], [math.sin(ang), math.cos(ang), 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    st2.coords_local = st2.coords_local @ rot_m.T + np.array([1.2, -0.8, 0.5])
+    # Displace strands slightly so 'H' filter recovers < 0.05 A exact helix core
+    for r_i in range(5, 10):
+        for ai in st2.residues[r_i].atom_indices:
+            st2.coords_local[ai] += np.array([0.0, 0.0, 4.5])
+
+    res_h = improve_fit_superpose(st2, st1, ss_filter="H", mode="3d_dp", cutoff=3.5)
+    assert res_h.num_pairs == 5
+    assert res_h.rmsd < 0.05
+
+    # Alignment mode on 'E' (strands) recovers exact strand alignment after applying strand transform
+    from prometeus.core.alignment import AlignmentModel
+
+    aln = AlignmentModel([
+        AlignmentRow(st1.id, list(range(10))),
+        AlignmentRow(st2.id, list(range(10))),
+    ])
+    res_e = improve_fit_superpose(st2, st1, ss_filter="E", mode="alignment", alignment=aln, cutoff=6.0)
+    assert res_e.num_pairs == 5
+    assert res_e.rmsd < 0.05
+
+    # Verify UI pair resolution in 's' mode & outside 's' mode, Ctrl+I, and Undo
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        proj.active_structure_id = st1.id
+
+        # In 's' mode with struct1=st1 (active ref *), struct2=st2 -> mobile=st2, target=st1
+        proj.mode = InteractionMode.SUPERPOSE
+        proj.superpose.struct1_id = st1.id
+        proj.superpose.struct2_id = st2.id
+        assert win._resolve_improve_fit_pair() == (st2.id, st1.id)
+
+        # If active ref (*) is st2, non-ref mobile is st1
+        proj.active_structure_id = st2.id
+        assert win._resolve_improve_fit_pair() == (st1.id, st2.id)
+
+        # Outside 's' mode: tracks _last_superposed_pair
+        proj.mode = InteractionMode.NAVIGATE
+        win._last_superposed_pair = (st2.id, st1.id)
+        assert win._resolve_improve_fit_pair() == (st2.id, st1.id)
+
+        # Trigger Ctrl+I -> runs Improve Fit via monkeypatched dialog -> Undo restores transform
+        monkeypatch.setattr(ImproveFitDialog, "exec", lambda self: ImproveFitDialog.Accepted)
+        before_tf = st2.transform.copy()
+        ev_ctrl_i = QKeyEvent(QKeyEvent.KeyPress, Qt.Key_I, Qt.ControlModifier)
+        assert win._handle_global_key(ev_ctrl_i) is True
+        assert not np.allclose(st2.transform, before_tf)
+
+        proj.undo()
+        assert np.allclose(st2.transform, before_tf)
+    finally:
+        win.close()
+        app.processEvents()
