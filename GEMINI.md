@@ -191,3 +191,8 @@ tests/                       # Testy pytest (uruchamiane na Windows i Linux z QT
   - Dodano okno dialogowe `ImproveFitDialog` z wyborem struktury ruchomej, referencyjnej, filtra SS, trybu parowania, progu odległości (`Å`) oraz opcjonalnej aktualizacji alignmentu.
   - Dodano pozycję **`Superpose -> Improve Fit... [Ctrl+I]`** oraz globalną obsługę skrótu `Ctrl+I`: w trybie `s` (`SUPERPOSE`) domyślnie optymalizuje strukturę niereferencyjną z pary na referencyjną (`*`), a poza trybem `s` — ostatnio nakładaną parę (`_last_superposed_pair`) z pełnym `Ctrl+Z`.
 - **Weryfikacja**: 35/35 testów `pytest` przeszło na Windows (`4.91s`) i Linux (`3.68s`); `python -m prometeus.app --smoke-test` kod `0`; przebudowane `Prometeus.exe` przeszło `--version` i `--smoke-test` (kod `0`). Zmiany czekają lokalnie przed pushem na GitHub.
+
+### 2026-12-14 (cz. 2) — Usuwanie pomylonych par w ręcznym Kabschu (`s`)
+- W `MainWindow._on_canvas_superpose_click()` (`src/prometeus/ui/main_window.py`) kliknięcie atomu należącego już do zdefiniowanej pary w `sup.pairs` usuwa tę parę (bez utraty pozostałych wybranych par), a ponowne kliknięcie oczekującego pierwszego atomu (`pending_first_atom`) anuluje go.
+- Dodano test `test_manual_kabsch_click_existing_pair_atom_removes_pair` w `tests/test_v015_features.py`.
+- **Weryfikacja**: 36/36 testów `pytest` przeszło na Windows (`3.81s`) i Linux (`3.39s`); przebudowane `Prometeus.exe` przeszło `--version` i `--smoke-test` (kod `0`). Zmiany czekają lokalnie przed pushem na GitHub.

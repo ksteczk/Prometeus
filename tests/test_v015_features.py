@@ -587,3 +587,42 @@ def test_improve_fit_ss_filters_modes_and_ctrl_i_pair_selection(monkeypatch) -> 
     finally:
         win.close()
         app.processEvents()
+
+
+def test_manual_kabsch_click_existing_pair_atom_removes_pair() -> None:
+    from prometeus.core.io.structure_io import load_structures_from_bytes
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=5, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "s1.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "s2.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+
+        proj.mode = InteractionMode.SUPERPOSE
+        proj.superpose.struct1_id = st1.id
+        proj.superpose.struct2_id = st2.id
+
+        # Add 2 pairs: (0, 0) and (4, 4)
+        win._on_canvas_superpose_click(st1.id, 0, 0)
+        win._on_canvas_superpose_click(st2.id, 0, 0)
+        win._on_canvas_superpose_click(st1.id, 1, 4)
+        win._on_canvas_superpose_click(st2.id, 1, 4)
+        assert proj.superpose.pairs == [(0, 0), (4, 4)]
+
+        # Clicking atom 0 on st2 removes pair (0, 0) without losing (4, 4)
+        win._on_canvas_superpose_click(st2.id, 0, 0)
+        assert proj.superpose.pairs == [(4, 4)]
+        assert proj.superpose.pending_first_atom is None
+
+        # Clicking pending atom twice cancels it cleanly
+        win._on_canvas_superpose_click(st1.id, 2, 8)
+        assert proj.superpose.pending_first_atom == (st1.id, 8)
+        win._on_canvas_superpose_click(st1.id, 2, 8)
+        assert proj.superpose.pending_first_atom is None
+    finally:
+        win.close()
+        app.processEvents()

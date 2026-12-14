@@ -1179,6 +1179,27 @@ class MainWindow(QMainWindow):
             self._run_tmalign(mobile_id, target_id, exit_mode=True)
             return
 
+        # If user clicks an atom already belonging to an existing pair, remove that pair
+        pair_idx = next(
+            (
+                i
+                for i, (a1, a2) in enumerate(sup.pairs)
+                if (sid == sup.struct1_id and a1 == atom_idx)
+                or (sid == sup.struct2_id and a2 == atom_idx)
+            ),
+            None,
+        )
+        if pair_idx is not None:
+            sup.pairs.pop(pair_idx)
+            sup.pending_first_atom = None
+            self.canvas.mark_geometry_dirty()
+            self.statusBar().showMessage(
+                f"Removed pair (remaining: {len(sup.pairs)}"
+                + (" — Press Enter to superpose (Kabsch))" if len(sup.pairs) >= 3 else f", need {3 - len(sup.pairs)} more)"),
+                4000,
+            )
+            return
+
         # Manual pair picking: first atom of each pair indicates mobile -> target direction
         if sup.pending_first_atom is None:
             sup.pending_first_atom = (sid, atom_idx)
@@ -1188,6 +1209,11 @@ class MainWindow(QMainWindow):
 
         first_sid, first_atom = sup.pending_first_atom
         if sid == first_sid:
+            if atom_idx == first_atom:
+                sup.pending_first_atom = None
+                self.canvas.mark_geometry_dirty()
+                self.statusBar().showMessage("Cancelled pending pair atom", 3000)
+                return
             # Replace pending atom on same structure
             sup.pending_first_atom = (sid, atom_idx)
             self.canvas.mark_geometry_dirty()
