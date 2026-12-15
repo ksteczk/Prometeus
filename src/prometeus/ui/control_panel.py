@@ -78,6 +78,8 @@ class ControlPanelWindow(QWidget):
         self._drag_paint_col: int | None = None
         self._drag_paint_state: bool | None = None
         self._mark_drag_start_row: int | None = None
+        self._mark_anchor_row: int | None = None
+        self._mark_anchor_base: set[tuple[str, int]] = set()
         self._mark_base_selection: set[tuple[str, int]] = set()
         self._struct_reorder_from_row: int | None = None
 
@@ -473,6 +475,9 @@ class ControlPanelWindow(QWidget):
             self.lig_table.setRowCount(0)
             return
 
+        if self._rendered_active_id != st.id:
+            self._mark_anchor_row = None
+            self._mark_anchor_base = set()
         self._rendered_active_id = st.id
         self.lbl_res_title.setText(f"Residues — {st.name} (click Cα/BB/SC/Col header)")
         self.res_table.setRowCount(len(st.protein_residue_indices))
@@ -775,14 +780,21 @@ class ControlPanelWindow(QWidget):
             if it is not None:
                 self._drag_paint_col = col
                 self._drag_paint_state = it.checkState() != Qt.Checked
-        elif col == 2 and self.project.mode == InteractionMode.MARK:
+        elif col == 2 and self.project.mode in (InteractionMode.MARK, InteractionMode.NAVIGATE):
             self._drag_paint_col = None
-            self._mark_drag_start_row = row
             mods = QApplication.keyboardModifiers()
-            self._mark_base_selection = (
-                set(self.project.selected_residues) if (mods & (Qt.ControlModifier | Qt.ShiftModifier)) else set()
-            )
-            self._apply_res_mark_range(row, row)
+            if (mods & Qt.ShiftModifier) and self._mark_anchor_row is not None:
+                self._mark_drag_start_row = self._mark_anchor_row
+                self._mark_base_selection = (
+                    set(self.project.selected_residues) if (mods & Qt.ControlModifier) else set(self._mark_anchor_base)
+                )
+                self._apply_res_mark_range(self._mark_anchor_row, row)
+            else:
+                self._mark_anchor_row = row
+                self._mark_anchor_base = set(self.project.selected_residues) if (mods & Qt.ControlModifier) else set()
+                self._mark_base_selection = set(self._mark_anchor_base)
+                self._mark_drag_start_row = row
+                self._apply_res_mark_range(row, row)
         else:
             self._drag_paint_col = None
             self._mark_drag_start_row = None
@@ -792,7 +804,7 @@ class ControlPanelWindow(QWidget):
             self._drag_paint_col = None
             self._mark_drag_start_row = None
             return
-        if self._mark_drag_start_row is not None and self.project.mode == InteractionMode.MARK:
+        if self._mark_drag_start_row is not None and self.project.mode in (InteractionMode.MARK, InteractionMode.NAVIGATE):
             self._apply_res_mark_range(self._mark_drag_start_row, row)
             return
         if self._drag_paint_col is not None and col == self._drag_paint_col and self._drag_paint_state is not None:

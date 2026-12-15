@@ -29,52 +29,42 @@ ELEMENT_COLORS: dict[str, RGB] = {
 }
 DEFAULT_ELEMENT_COLOR: RGB = (200, 120, 255)
 
-# 5x5 color matrix shown in 'c' mode (24 high-contrast colors on black + None for [0] Reset)
+# 5x5 color matrix shown in 'c' mode (24 vivid, saturated colors matching QColorDialog + None for [0] Reset)
 PALETTE_5X5: list[RGB | None] = [
-    # Row 1: vivid primaries / Insight II staples
-    (255, 70, 70),     # 1: Red
-    (70, 230, 90),     # 2: Green
-    (70, 150, 255),    # 3: Blue
-    (255, 230, 60),    # 4: Yellow
-    (0, 225, 225),     # 5: Cyan
-    # Row 2: vibrant secondaries
-    (235, 80, 235),    # 6: Magenta
-    (255, 155, 40),    # 7: Orange
-    (175, 120, 255),   # 8: Violet
-    (255, 135, 185),   # 9: Pink
-    (165, 245, 70),    # Lime
-    # Row 3: bright / pastel high-contrast
-    (255, 195, 110),   # Peach
-    (110, 240, 200),   # Mint
-    (125, 205, 255),   # Sky
-    (220, 175, 255),   # Lavender
-    (255, 250, 155),   # Pale Yellow
-    # Row 4: deeper saturated tones (still clear on black)
-    (220, 50, 110),    # Crimson / Rose
-    (45, 175, 130),    # Emerald
-    (95, 105, 240),    # Indigo
-    (215, 130, 50),    # Amber / Ochre
-    (155, 75, 210),    # Purple
-    # Row 5: neutrals + reset
-    (245, 245, 245),   # White
-    (190, 195, 205),   # Light Gray
-    (130, 138, 150),   # Medium Gray
-    (210, 190, 150),   # Sand / Tan
+    # Row 1: keys 1-5 — vivid bright primaries
+    (255, 50, 50),     # 1: Red
+    (45, 225, 65),     # 2: Green
+    (50, 130, 255),    # 3: Blue
+    (255, 235, 30),    # 4: Yellow
+    (0, 235, 235),     # 5: Cyan
+    # Row 2: keys 6-9 + Chartreuse — bright saturated secondaries
+    (245, 45, 245),    # 6: Magenta
+    (255, 145, 0),     # 7: Orange
+    (165, 70, 255),    # 8: Violet
+    (255, 65, 155),    # 9: Hot Pink
+    (150, 255, 30),    # 10: Lime / Chartreuse
+    # Row 3: vivid QColorDialog mid-bright hues (no washed-out pastels)
+    (255, 95, 35),     # 11: Vermilion / Bright Coral
+    (0, 235, 140),     # 12: Spring Green
+    (0, 165, 255),     # 13: Azure / Deep Sky
+    (125, 40, 255),    # 14: Electric Purple
+    (255, 195, 0),     # 15: Gold
+    # Row 4: rich deep saturated hues (matching QColorDialog Col swatches)
+    (210, 0, 75),      # 16: Crimson
+    (0, 175, 90),      # 17: Emerald
+    (40, 70, 235),     # 18: Royal Blue
+    (205, 100, 0),     # 19: Copper / Burnt Orange
+    (195, 0, 155),     # 20: Deep Plum / Berry
+    # Row 5: crisp neutrals + reset
+    (255, 255, 255),   # 21: Pure White
+    (195, 200, 210),   # 22: Silver
+    (128, 136, 148),   # 23: Slate Gray
+    (210, 165, 85),    # 24: Warm Tan / Bronze
     None,              # Slot 25: Reset to element colors (key '0')
 ]
 
 # Predefined colors mapped to keys 1-9 in 'c' mode (also shown on main toolbar)
-QUICK_COLORS_1_TO_9: list[RGB] = [
-    (255, 70, 70),     # 1: Red
-    (70, 230, 90),     # 2: Green
-    (70, 150, 255),    # 3: Blue
-    (255, 230, 60),    # 4: Yellow
-    (0, 225, 225),     # 5: Cyan
-    (235, 80, 235),    # 6: Magenta
-    (255, 155, 40),    # 7: Orange
-    (175, 120, 255),   # 8: Violet
-    (255, 135, 185),   # 9: Pink
-]
+QUICK_COLORS_1_TO_9: list[RGB] = [c for c in PALETTE_5X5[:9] if c is not None]
 
 # Temporary colors used in superposition ('s') and Mark ('m') modes
 SUPERPOSE_COLOR_1: RGB = (60, 235, 90)    # Green (first picked structure)

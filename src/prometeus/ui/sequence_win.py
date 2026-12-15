@@ -88,10 +88,15 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         self._color_drag_targets: dict[tuple[str, int], bool] = {}
         self._color_anchor_col: int | None = None
         self._mark_base_selection: set[tuple[str, int]] = set()
+        self._mark_anchor_cell: tuple[int, int] | None = None
+        self._mark_anchor_base: set[tuple[str, int]] = set()
+        self._wrap_col_offset: int = 0
         self._fig_drag_start_col: int = 0
         self._fig_drag_val: bool = True
         self._fig_before_mask: list[bool] = []
         self._last_hover_text: str = ""
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.horizontalScrollBar().valueChanged.connect(self._on_hbar_value_changed)
 
     def _font(self) -> QFont:
         font = QFont("Consolas", self.project.preferences.sequence_font_size)
@@ -116,9 +121,12 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         if self.project.preferences.sequence_wrap:
             avail_px = max(char_w * 10, vp_w - left_gutter_w - right_gutter_w - 16)
             wrap_width = max(10, avail_px // char_w)
-            num_blocks = max(1, math.ceil(n_cols / wrap_width))
+            off = max(0, min(self._wrap_col_offset, wrap_width - 1))
+            self._wrap_col_offset = off
+            num_blocks = max(1, math.ceil((n_cols + off) / wrap_width))
             total_w = vp_w
         else:
+            self._wrap_col_offset = 0
             wrap_width = n_cols
             num_blocks = 1
             total_w = left_gutter_w + wrap_width * char_w + right_gutter_w + 16
@@ -143,6 +151,27 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             total_h=total_h,
         )
 
+    def _on_hbar_value_changed(self, value: int) -> None:
+        if self.project.preferences.sequence_wrap:
+            val = max(0, int(value))
+            if val != self._wrap_col_offset:
+                self._wrap_col_offset = val
+                self.sync_scrollbars()
+
+    def nudge_horizontal(self, delta_cols: int) -> None:
+        """Shift alignment horizontally (adjusts wrap phase in Wrap mode, scrolls otherwise)."""
+        hbar = self.horizontalScrollBar()
+        if self.project.preferences.sequence_wrap:
+            m = self._compute_metrics()
+            max_off = max(0, m.wrap_width - 1)
+            new_off = max(0, min(max_off, self._wrap_col_offset + int(delta_cols)))
+            if new_off != self._wrap_col_offset:
+                self._wrap_col_offset = new_off
+                self.sync_scrollbars()
+        else:
+            m = self._compute_metrics()
+            hbar.setValue(hbar.value() + int(delta_cols) * m.char_w)
+
     def sync_scrollbars(self) -> None:
         m = self._compute_metrics()
         vp_w = max(1, self.viewport().width())
@@ -150,9 +179,19 @@ class SequenceCanvasWidget(QAbstractScrollArea):
 
         hbar = self.horizontalScrollBar()
         vbar = self.verticalScrollBar()
-        hbar.setRange(0, max(0, m.total_w - vp_w))
-        hbar.setPageStep(vp_w)
-        hbar.setSingleStep(m.char_w * 4)
+        hbar.blockSignals(True)
+        if self.project.preferences.sequence_wrap:
+            max_off = max(1, m.wrap_width - 1)
+            self._wrap_col_offset = max(0, min(self._wrap_col_offset, m.wrap_width - 1))
+            hbar.setRange(0, max_off)
+            hbar.setPageStep(max(4, m.wrap_width // 4))
+            hbar.setSingleStep(1)
+            hbar.setValue(self._wrap_col_offset)
+        else:
+            hbar.setRange(0, max(0, m.total_w - vp_w))
+            hbar.setPageStep(vp_w)
+            hbar.setSingleStep(m.char_w * 4)
+        hbar.blockSignals(False)
 
         vbar.setRange(0, max(0, m.total_h - vp_h))
         vbar.setPageStep(vp_h)
@@ -169,7 +208,10 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         region is 'figure_header', 'name', 'seq', or 'none'.
         """
         m = metrics or self._compute_metrics()
-        x = pos.x() + self.horizontalScrollBar().value()
+        wrapped = self.project.preferences.sequence_wrap
+        off = min(self._wrap_col_offset, m.wrap_width - 1) if wrapped else 0
+        eff_sx = 0 if wrapped else self.horizontalScrollBar().value()
+        x = pos.x() + eff_sx
         y = pos.y() + self.verticalScrollBar().value() - 8
 
         n_rows = len(self.project.alignment.rows)
@@ -188,7 +230,10 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                 local_col = int((x - m.seq_x0) // m.char_w)
                 local_col_clamped = max(0, min(m.wrap_width - 1, local_col))
                 vcol = block_idx * m.wrap_width + local_col_clamped
-                return ("figure_header", -1, vcol, vcol)
+                gcol = vcol - off
+                if gcol < 0:
+                    return ("none", -1, -1, -1)
+                return ("figure_header", -1, gcol, vcol)
             return ("none", -1, -1, -1)
 
         local_row = row_in_block - m.header_rows
@@ -201,7 +246,9 @@ class SequenceCanvasWidget(QAbstractScrollArea):
         local_col = int((x - m.seq_x0) // m.char_w)
         local_col_clamped = max(0, min(m.wrap_width - 1, local_col))
         vcol = block_idx * m.wrap_width + local_col_clamped
-        gcol = vcol
+        gcol = vcol - off
+        if gcol < 0:
+            return ("none", -1, -1, -1)
         return ("seq", local_row, gcol, vcol)
 
     def _edge_labels(self, row_idx: int, start_c: int, end_c: int) -> tuple[str, str]:
@@ -238,7 +285,9 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             return
 
         m = self._compute_metrics()
-        sx = self.horizontalScrollBar().value()
+        wrapped = self.project.preferences.sequence_wrap
+        off = min(self._wrap_col_offset, m.wrap_width - 1) if wrapped else 0
+        sx = 0 if wrapped else self.horizontalScrollBar().value()
         sy = self.verticalScrollBar().value()
         vp_h = self.viewport().height()
         n_cols = self.project.alignment.num_cols
@@ -253,8 +302,10 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             if block_y + m.block_h < 0 or block_y > vp_h:
                 continue
 
-            col_start = b_idx * m.wrap_width
-            col_end = min(n_cols, col_start + m.wrap_width)
+            v_start = b_idx * m.wrap_width
+            v_end = min(off + n_cols, v_start + m.wrap_width)
+            col_start = max(0, v_start - off)
+            col_end = max(col_start, min(n_cols, v_end - off))
 
             if in_fig and m.header_rows > 0:
                 hdr_text_y = block_y + fm.ascent() + 1
@@ -262,7 +313,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                 painter.drawText(6 - sx, hdr_text_y, "Figure blocks:")
                 sq_size = max(6, min(m.char_w - 2, m.line_h - 4))
                 for c in range(col_start, col_end):
-                    cell_x = m.seq_x0 + (c - col_start) * m.char_w - sx
+                    cell_x = m.seq_x0 + (c + off - v_start) * m.char_w - sx
                     if cell_x + m.char_w < 0 or cell_x > self.viewport().width():
                         continue
                     active_col = c < len(fig_mask) and fig_mask[c]
@@ -316,7 +367,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
 
                 # Sequence columns
                 for c in range(col_start, col_end):
-                    cell_x = m.seq_x0 + (c - col_start) * m.char_w - sx
+                    cell_x = m.seq_x0 + (c + off - v_start) * m.char_w - sx
                     if cell_x + m.char_w < 0 or cell_x > self.viewport().width():
                         continue
                     cell_val = row.cells[c] if c < len(row.cells) else None
@@ -352,19 +403,19 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                             painter.drawRect(QRectF(cell_x, row_y, m.char_w - 1, m.line_h - 1))
 
                 # Right gutter: end tag
-                right_x = m.seq_x0 + (col_end - col_start) * m.char_w + m.char_w - sx
+                right_x = m.seq_x0 + max(1, v_end - v_start) * m.char_w + m.char_w - sx
                 painter.setPen(QColor(180, 188, 200))
                 painter.drawText(right_x, text_y, right_tag)
 
             # Bottom Insight II tick ruler under this block
             ruler_y = block_y + (m.header_rows + len(rows)) * m.line_h + 3
-            ruler_x0 = m.seq_x0 - sx
-            ruler_x1 = m.seq_x0 + max(1, col_end - col_start) * m.char_w - sx
+            ruler_x0 = m.seq_x0 + max(0, col_start + off - v_start) * m.char_w - sx
+            ruler_x1 = m.seq_x0 + max(1, v_end - v_start) * m.char_w - sx
             painter.setPen(QPen(QColor(135, 145, 160), 1))
             painter.drawLine(int(ruler_x0), int(ruler_y), int(ruler_x1), int(ruler_y))
             for c in range(col_start, col_end):
                 if (c + 1) % 10 == 0 or c == col_start:
-                    tx = int(m.seq_x0 + (c - col_start) * m.char_w + m.char_w * 0.5 - sx)
+                    tx = int(m.seq_x0 + (c + off - v_start) * m.char_w + m.char_w * 0.5 - sx)
                     painter.drawLine(tx, int(ruler_y), tx, int(ruler_y + 5))
 
         painter.end()
@@ -496,14 +547,32 @@ class SequenceCanvasWidget(QAbstractScrollArea):
                     self.project.notify("selection")
                 event.accept()
                 return
-            if region == "seq":
+            if region == "seq" and 0 <= gcol < self.project.alignment.num_cols:
                 self._drag_kind = "mark"
-                self._drag_row = row_idx
-                self._drag_start_col = gcol
-                self._mark_base_selection = (
-                    set(self.project.selected_residues) if (mods & (Qt.ControlModifier | Qt.ShiftModifier)) else set()
-                )
-                self._apply_mark_rect(row_idx, gcol, row_idx, gcol)
+                has_shift = bool(mods & Qt.ShiftModifier)
+                has_ctrl = bool(mods & Qt.ControlModifier)
+                anchor = self._mark_anchor_cell
+                n_rows = len(self.project.alignment.rows)
+                n_cols = self.project.alignment.num_cols
+                if (
+                    has_shift
+                    and anchor is not None
+                    and 0 <= anchor[0] < n_rows
+                    and 0 <= anchor[1] < n_cols
+                ):
+                    ar, ac = anchor
+                    self._drag_row = ar
+                    self._drag_start_col = ac
+                    self._mark_base_selection = set(self._mark_anchor_base)
+                    self._apply_mark_rect(ar, ac, row_idx, gcol)
+                else:
+                    base = set(self.project.selected_residues) if has_ctrl else set()
+                    self._mark_anchor_cell = (row_idx, gcol)
+                    self._mark_anchor_base = set(base)
+                    self._drag_row = row_idx
+                    self._drag_start_col = gcol
+                    self._mark_base_selection = base
+                    self._apply_mark_rect(row_idx, gcol, row_idx, gcol)
                 event.accept()
                 return
 
@@ -563,7 +632,7 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             return
 
         if region == "seq":
-            if gcol >= len(row.cells):
+            if gcol < 0 or gcol >= len(row.cells):
                 return
             cell_val = row.cells[gcol]
             self._drag_before_snap = self.project.alignment.to_snapshot()
@@ -573,9 +642,9 @@ class SequenceCanvasWidget(QAbstractScrollArea):
             self._drag_start_vcol = vcol
 
             btn = event.button()
-            if btn == Qt.RightButton and cell_val is not None:
+            if btn == Qt.RightButton:
                 self._drag_kind = "rmb_res"
-            elif btn == Qt.LeftButton and cell_val is not None:
+            elif btn == Qt.LeftButton:
                 self._drag_kind = "lmb_res"
             elif btn == Qt.MiddleButton and cell_val is not None:
                 self._drag_kind = "mmb_res"
@@ -657,7 +726,8 @@ class SequenceCanvasWidget(QAbstractScrollArea):
 
         m = self._drag_metrics
         # Compute virtual column cleanly using frozen drag metrics (wrap-aware!)
-        x = event.position().x() + self.horizontalScrollBar().value()
+        eff_sx = 0 if self.project.preferences.sequence_wrap else self.horizontalScrollBar().value()
+        x = event.position().x() + eff_sx
         y = event.position().y() + self.verticalScrollBar().value() - 8
         block_idx = max(0, int(y // m.block_h)) if self.project.preferences.sequence_wrap else 0
         local_col = max(0, min(m.wrap_width - 1, int((x - m.seq_x0) // m.char_w)))
@@ -757,6 +827,18 @@ class SequenceWindow(QWidget):
         self.chk_wrap.toggled.connect(self._on_wrap_toggled)
         bar_layout.addWidget(self.chk_wrap)
 
+        self.btn_shift_left = QPushButton("◀")
+        self.btn_shift_left.setFixedWidth(26)
+        self.btn_shift_left.setToolTip("Shift entire alignment view/wrap left by 5 columns")
+        self.btn_shift_left.clicked.connect(lambda: self.canvas.nudge_horizontal(-5))
+        bar_layout.addWidget(self.btn_shift_left)
+
+        self.btn_shift_right = QPushButton("▶")
+        self.btn_shift_right.setFixedWidth(26)
+        self.btn_shift_right.setToolTip("Shift entire alignment view/wrap right by 5 columns")
+        self.btn_shift_right.clicked.connect(lambda: self.canvas.nudge_horizontal(5))
+        bar_layout.addWidget(self.btn_shift_right)
+
         bar_layout.addWidget(QLabel("Font:"))
         self.spin_font = QSpinBox()
         self.spin_font.setRange(8, 28)
@@ -818,6 +900,11 @@ class SequenceWindow(QWidget):
 
     def _on_wrap_toggled(self, checked: bool) -> None:
         self.project.preferences.sequence_wrap = checked
+        self.canvas._wrap_col_offset = 0
+        hbar = self.canvas.horizontalScrollBar()
+        hbar.blockSignals(True)
+        hbar.setValue(0)
+        hbar.blockSignals(False)
         self.canvas.sync_scrollbars()
 
     def _on_font_changed(self, size: int) -> None:

@@ -15,7 +15,7 @@ from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from prometeus.core.commands import AddStructuresCommand
-from prometeus.core.constants import MARK_COLOR_TEAL
+from prometeus.core.constants import MARK_COLOR_TEAL, PALETTE_5X5, QUICK_COLORS_1_TO_9
 from prometeus.core.full_length import match_full_length_sequences, parse_fasta_file, smith_waterman_align
 from prometeus.core.io.docx_export import DocxExportOptions, export_alignment_docx
 from prometeus.core.io.project_io import load_project, save_project
@@ -623,6 +623,159 @@ def test_manual_kabsch_click_existing_pair_atom_removes_pair() -> None:
         assert proj.superpose.pending_first_atom == (st1.id, 8)
         win._on_canvas_superpose_click(st1.id, 2, 8)
         assert proj.superpose.pending_first_atom is None
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_vivid_palette_saturation() -> None:
+    assert len(PALETTE_5X5) == 25
+    assert PALETTE_5X5[-1] is None
+    colored = [c for c in PALETTE_5X5[:24] if c is not None]
+    assert len(colored) == 24
+    assert len(set(colored)) == 24
+    assert QUICK_COLORS_1_TO_9 == colored[:9]
+    chromatic = [rgb for rgb in colored if max(rgb) - min(rgb) > 25]
+    assert len(chromatic) >= 21
+    for rgb in chromatic:
+        assert max(rgb) - min(rgb) >= 100 and max(rgb) >= 165, f"Pastel or low-contrast color found: {rgb}"
+
+
+def test_shift_click_domain_mark_cp_and_seq(monkeypatch) -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "dom1.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "dom2.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        proj.active_structure_id = st1.id
+        proj.mode = InteractionMode.MARK
+        win._refresh_all("all")
+        win.sequence_win.resize(900, 360)
+        canvas = win.sequence_win.canvas
+        canvas.resize(880, 300)
+        canvas.sync_scrollbars()
+        app.processEvents()
+
+        # 1) Control Panel Shift+Click range selection + Ctrl+Click additional domain
+        monkeypatch.setattr(QApplication, "keyboardModifiers", lambda: Qt.NoModifier)
+        win.control_panel._on_res_cell_pressed(1, 2)
+        assert proj.selected_residues == {(st1.id, 1)}
+
+        monkeypatch.setattr(QApplication, "keyboardModifiers", lambda: Qt.ShiftModifier)
+        win.control_panel._on_res_cell_pressed(4, 2)
+        assert proj.selected_residues == {(st1.id, i) for i in range(1, 5)}
+
+        monkeypatch.setattr(QApplication, "keyboardModifiers", lambda: Qt.ControlModifier)
+        win.control_panel._on_res_cell_pressed(8, 2)
+        assert proj.selected_residues == {(st1.id, i) for i in range(1, 5)} | {(st1.id, 8)}
+
+        monkeypatch.setattr(QApplication, "keyboardModifiers", lambda: Qt.ShiftModifier)
+        win.control_panel._on_res_cell_pressed(10, 2)
+        expected_cp = {(st1.id, i) for i in range(1, 5)} | {(st1.id, i) for i in range(8, 11)}
+        assert proj.selected_residues == expected_cp
+
+        # 2) Sequence Window MARK ('m') Shift+Click rectangular block + Ctrl second domain
+        m = canvas._compute_metrics()
+
+        def _seq_click(row_idx: int, col_idx: int, mods: Qt.KeyboardModifiers) -> None:
+            px = m.seq_x0 + col_idx * m.char_w + m.char_w * 0.5
+            py = 8 + (m.header_rows + row_idx) * m.line_h + m.line_h * 0.5
+            pos = QPointF(px, py)
+            ev = QMouseEvent(QEvent.MouseButtonPress, pos, pos, Qt.LeftButton, Qt.LeftButton, mods)
+            canvas.mousePressEvent(ev)
+            ev_rel = QMouseEvent(QEvent.MouseButtonRelease, pos, pos, Qt.LeftButton, Qt.NoButton, mods)
+            canvas.mouseReleaseEvent(ev_rel)
+
+        _seq_click(0, 1, Qt.NoModifier)
+        assert proj.selected_residues == {(st1.id, 1)}
+
+        _seq_click(1, 5, Qt.ShiftModifier)
+        block1 = {(st1.id, i) for i in range(1, 6)} | {(st2.id, i) for i in range(1, 6)}
+        assert proj.selected_residues == block1
+
+        _seq_click(0, 8, Qt.ControlModifier)
+        assert proj.selected_residues == block1 | {(st1.id, 8)}
+
+        _seq_click(0, 10, Qt.ShiftModifier)
+        assert proj.selected_residues == block1 | {(st1.id, i) for i in range(8, 11)}
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_sequence_always_hbar_wrap_shift_and_gap_split_drag() -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    proj.preferences.sequence_wrap = True
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "gap_a.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "gap_b.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        # Create an insertion/gap run of 4 dashes inside row 0 at cols 1..4
+        proj.alignment.shift_suffix_right(0, 1, 4)
+        win._refresh_all("all")
+        win.sequence_win.resize(520, 320)
+        canvas = win.sequence_win.canvas
+        canvas.resize(500, 260)
+        canvas.sync_scrollbars()
+        app.processEvents()
+
+        assert canvas.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
+        assert canvas.horizontalScrollBar().maximum() >= 1
+
+        fasta_before = proj.alignment.export_fasta({s.id: s for s in proj.structures})
+        win.sequence_win.btn_shift_right.click()
+        assert canvas._wrap_col_offset == 5
+        assert canvas.horizontalScrollBar().value() == 5
+        # Wrap phase shift changes visual alignment phase without altering FASTA data
+        assert proj.alignment.export_fasta({s.id: s for s in proj.structures}) == fasta_before
+
+        # Hit test respects wrap offset: empty left padding yields 'none'; col 0 sits at vcol 5
+        m = canvas._compute_metrics()
+        pad_pos = QPointF(m.seq_x0 + m.char_w * 0.5, 8 + m.line_h * 0.5)
+        assert canvas._hit_test(pad_pos, m)[0] == "none"
+        col0_pos = QPointF(m.seq_x0 + 5 * m.char_w + m.char_w * 0.5, 8 + m.line_h * 0.5)
+        assert canvas._hit_test(col0_pos, m) == ("seq", 0, 0, 5)
+
+        win.sequence_win.btn_shift_left.click()
+        assert canvas._wrap_col_offset == 0
+
+        def _seq_drag(row_idx: int, start_col: int, end_col: int, button: Qt.MouseButton) -> None:
+            cm = canvas._compute_metrics()
+            y = 8 + (cm.header_rows + row_idx) * cm.line_h + cm.line_h * 0.5
+            p0 = QPointF(cm.seq_x0 + start_col * cm.char_w + cm.char_w * 0.5, y)
+            p1 = QPointF(cm.seq_x0 + end_col * cm.char_w + cm.char_w * 0.5, y)
+            canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p0, p0, button, button, Qt.NoModifier))
+            canvas.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p1, p1, Qt.NoButton, button, Qt.NoModifier))
+            canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p1, p1, button, Qt.NoButton, Qt.NoModifier))
+
+        # Before split: row 0 = [0, None, None, None, None, 1, 2, ...]
+        assert proj.alignment.rows[0].cells[:7] == [0, None, None, None, None, 1, 2]
+
+        # 1) RMB drag right in the middle of the gap (col 2 -> col 4) splits gap cleanly
+        _seq_drag(0, 2, 4, Qt.RightButton)
+        assert proj.alignment.rows[0].cells[:9] == [0, None, None, None, None, None, None, 1, 2]
+
+        # 2) LMB drag right on the middle of the gap (col 3 -> col 4) pulls prefix [0..3] right
+        _seq_drag(0, 3, 4, Qt.LeftButton)
+        assert proj.alignment.rows[0].cells[:9] == [None, 0, None, None, None, None, None, 1, 2]
+
+        # 3) LMB drag left on the middle of the gap (col 3 -> col 2) splits/shifts prefix left
+        _seq_drag(0, 3, 2, Qt.LeftButton)
+        assert proj.alignment.rows[0].cells[:9] == [0, None, None, None, None, None, None, 1, 2]
+
+        # 4) MMB drag left in the gap (col 2 -> col 1) moves the ENTIRE contiguous gap block
+        _seq_drag(0, 2, 1, Qt.MiddleButton)
+        assert proj.alignment.rows[0].cells[:9] == [None, None, None, None, None, None, 0, 1, 2]
     finally:
         win.close()
         app.processEvents()
