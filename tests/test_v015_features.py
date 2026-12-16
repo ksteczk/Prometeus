@@ -779,3 +779,519 @@ def test_sequence_always_hbar_wrap_shift_and_gap_split_drag() -> None:
     finally:
         win.close()
         app.processEvents()
+
+
+def test_popup_close_does_not_leave_dangling_active_popup() -> None:
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        win._trigger_color_mode_popup()
+        app.processEvents()
+        popup = win._get_active_popup()
+        assert popup is not None
+        popup._pick((255, 0, 0), False)
+        app.processEvents()
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
+        assert win._get_active_popup() is None
+
+        # Subsequent Esc / c / d / h shortcuts must never raise deleted-C++-object RuntimeError
+        for qt_key, txt in (
+            (Qt.Key_Escape, ""),
+            (Qt.Key_D, "d"),
+            (Qt.Key_H, "h"),
+            (Qt.Key_C, "c"),
+            (Qt.Key_Escape, ""),
+        ):
+            ev = QKeyEvent(QEvent.KeyPress, qt_key, Qt.NoModifier, txt)
+            assert win._handle_global_key(ev) is True
+            app.processEvents()
+            QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            app.processEvents()
+        assert win._get_active_popup() is None
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_sequence_scrollbars_visible_non_black_and_safe_resize() -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    proj.preferences.sequence_wrap = True
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=120, include_ligand=False)
+        sts = [load_structures_from_bytes(pdb_txt.encode(), f"sb_{i}.pdb")[0] for i in range(4)]
+        proj.execute(AddStructuresCommand(sts), topic="all")
+        win._refresh_all("all")
+        win.sequence_win.resize(620, 260)
+        win.sequence_win.show()
+        app.processEvents()
+
+        canvas = win.sequence_win.canvas
+        assert canvas.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
+        assert canvas.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
+        assert win.sequence_win.minimumSizeHint().width() < 950
+
+        hbar = canvas.horizontalScrollBar()
+        vbar = canvas.verticalScrollBar()
+        assert hbar.isVisible() and vbar.isVisible()
+
+        for bar in (hbar, vbar):
+            img = bar.grab().toImage()
+            has_non_black = any(
+                max(
+                    img.pixelColor(x, y).red(),
+                    img.pixelColor(x, y).green(),
+                    img.pixelColor(x, y).blue(),
+                ) > 40
+                for y in range(0, img.height(), max(1, img.height() // 8))
+                for x in range(0, img.width(), max(1, img.width() // 24))
+            )
+            assert has_non_black, "Scrollbar rendered all black!"
+
+        for wrap in (True, False):
+            proj.preferences.sequence_wrap = wrap
+            win.sequence_win.refresh()
+            canvas._wrap_col_offset = 10 if wrap else 0
+            for sz in ((300, 90), (500, 120), (1200, 500), (220, 60), (850, 320)):
+                win.sequence_win.resize(*sz)
+                app.processEvents()
+                canvas.viewport().repaint()
+                app.processEvents()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_click_residue_in_sequence_or_canvas_scrolls_control_panel() -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    proj.preferences.sequence_wrap = False
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=100, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "scr1.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "scr2.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        proj.active_structure_id = st1.id
+        win._refresh_all("all")
+
+        win.control_panel.resize(410, 380)
+        win.control_panel.show()
+        win.sequence_win.resize(1300, 340)
+        win.sequence_win.show()
+        app.processEvents()
+
+        res_table = win.control_panel.res_table
+        assert res_table.verticalScrollBar().value() == 0
+
+        canvas = win.sequence_win.canvas
+        m = canvas._compute_metrics()
+        sx = canvas.horizontalScrollBar().value()
+        pos_s2_80 = QPointF(
+            m.seq_x0 + 80 * m.char_w + m.char_w * 0.5 - sx,
+            8 + (m.header_rows + 1) * m.line_h + m.line_h * 0.5,
+        )
+        canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_s2_80, pos_s2_80, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos_s2_80, pos_s2_80, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        app.processEvents()
+
+        assert proj.active_structure_id == st2.id
+        assert res_table.verticalScrollBar().value() > 0
+        it80 = res_table.item(80, 2)
+        assert it80 is not None
+        assert res_table.visualItemRect(it80).intersects(res_table.viewport().rect())
+
+        # Clicking residue 75 on st1 in 3D canvas switches active structure and scrolls to 75
+        win.canvas.residueClicked.emit(st1.id, 75)
+        app.processEvents()
+        assert proj.active_structure_id == st1.id
+        assert res_table.verticalScrollBar().value() > 0
+        it75 = res_table.item(75, 2)
+        assert it75 is not None
+        assert res_table.visualItemRect(it75).intersects(res_table.viewport().rect())
+
+        # In MARK mode, clicking st2 residue keeps '*' ref st1.id, and clicking st1 residue 85 scrolls to 85
+        proj.mode = InteractionMode.MARK
+        pos_s2_10 = QPointF(
+            m.seq_x0 + 10 * m.char_w + m.char_w * 0.5 - sx,
+            8 + (m.header_rows + 1) * m.line_h + m.line_h * 0.5,
+        )
+        canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_s2_10, pos_s2_10, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos_s2_10, pos_s2_10, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        app.processEvents()
+        assert proj.active_structure_id == st1.id
+
+        pos_s1_85 = QPointF(
+            m.seq_x0 + 85 * m.char_w + m.char_w * 0.5 - sx,
+            8 + m.header_rows * m.line_h + m.line_h * 0.5,
+        )
+        canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, pos_s1_85, pos_s1_85, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, pos_s1_85, pos_s1_85, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+        app.processEvents()
+        it85 = res_table.item(85, 2)
+        assert it85 is not None
+        assert res_table.visualItemRect(it85).intersects(res_table.viewport().rect())
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_stale_alignment_indices_sanitized_and_tm_invalidated_on_delete(tmp_path: Path) -> None:
+    from prometeus.core.commands import DeleteResiduesCommand
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "t1.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "t2.pdb")[0]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+
+        # 1) Simulate stale TM-align result captured before deleting residues on st2
+        win._run_tmalign(st2.id, st1.id, exit_mode=True)
+        assert proj.superpose.last_tm_result is not None
+        assert win.tm_banner.isVisibleTo(win) or not win.tm_banner.isHidden()
+
+        proj.execute(DeleteResiduesCommand([(st2.id, 10), (st2.id, 11)]), topic="all")
+        assert proj.superpose.last_tm_result is None
+        assert win.tm_banner.isHidden() is True
+
+        proj.undo()
+        assert proj.superpose.last_tm_result is not None
+
+        # 2) Simulate corrupted project with out-of-range cell indices beyond protein length
+        proj.alignment.rows[1].cells.extend([99, 100])
+        proj.alignment._normalize_lengths()
+        by_id = {s.id: s for s in proj.structures}
+
+        # Direct FASTA & DOCX export must still succeed without IndexError
+        fasta_txt = proj.alignment.export_fasta(by_id)
+        assert ">t2" in fasta_txt
+        docx_out = tmp_path / "safe_export.docx"
+        export_alignment_docx(proj, docx_out, DocxExportOptions(color_mode="user"))
+        assert docx_out.is_file()
+
+        # Saving and reloading automatically sanitizes the alignment
+        proj_path = tmp_path / "corrupt.prometeus"
+        save_project(proj, proj_path)
+        reloaded = load_project(proj_path)
+        reloaded.alignment.validate_invariants({s.id: s for s in reloaded.structures})
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_figure_dual_markers_fasta_Xx_and_docx_nonlinear(tmp_path: Path) -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    proj.preferences.sequence_wrap = False
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "nl1.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "nl2.pdb")[0]
+        # Attach full-length offset to st1 so fl numbering differs cleanly from PDB seq_num
+        st1.full_length_sequence = "MMMMM" + "".join(st1.residues[i].one_letter for i in st1.protein_residue_indices)
+        st1.full_length_map = [5 + i for i in range(len(st1.protein_residue_indices))]
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        # Introduce a gap in st2 inside the non-linear block at col 7..8 -> wait: test both non-gap and all-gap!
+        proj.mode = InteractionMode.FIGURE
+        win._refresh_all("all")
+        win.sequence_win.resize(900, 360)
+        canvas = win.sequence_win.canvas
+        canvas.resize(880, 300)
+        canvas.sync_scrollbars()
+        app.processEvents()
+
+        m = canvas._compute_metrics()
+        assert m.header_rows == 2
+
+        def _drag_hdr(hdr_row: int, c0: int, c1: int) -> None:
+            y = 8 + hdr_row * m.line_h + m.line_h * 0.5
+            p0 = QPointF(m.seq_x0 + c0 * m.char_w + m.char_w * 0.5, y)
+            p1 = QPointF(m.seq_x0 + c1 * m.char_w + m.char_w * 0.5, y)
+            canvas.mousePressEvent(QMouseEvent(QEvent.MouseButtonPress, p0, p0, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            canvas.mouseMoveEvent(QMouseEvent(QEvent.MouseMove, p1, p1, Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+            canvas.mouseReleaseEvent(QMouseEvent(QEvent.MouseButtonRelease, p1, p1, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+        # Row 0 (green 'X'): mark cols 1..3; Row 1 (blue 'x' non-linear): mark cols 7..9
+        _drag_hdr(0, 1, 3)
+        _drag_hdr(1, 7, 9)
+        assert proj.alignment.all_figure_blocks() == [(1, 4, False), (7, 10, True)]
+
+        # Marking blue over green col 3 switches it cleanly from 'X' to 'x' (mutually exclusive), then restore green
+        _drag_hdr(1, 3, 3)
+        assert proj.alignment.nonlinear_mask[3] is True and proj.alignment.figure_mask[3] is False
+        _drag_hdr(0, 3, 3)
+        assert proj.alignment.figure_mask[3] is True and proj.alignment.nonlinear_mask[3] is False
+
+        # Export FASTA includes >sele first line with 'X' and 'x' and full-length st1 sequence
+        by_id = {s.id: s for s in proj.structures}
+        fasta = proj.alignment.export_fasta(by_id, line_width=80)
+        lines = fasta.splitlines()
+        assert lines[0] == ">sele"
+        assert lines[1] == "------XXX---xxx--"
+        assert lines[2] == f">{st1.name}"
+        assert lines[3].startswith("MMMMM")
+        assert lines[4] == f">{st2.name}"
+        assert lines[5].startswith("-----")
+        assert len(lines[1]) == len(lines[3]) == len(lines[5])
+
+        # Structure-only export preserves compact 12-col FASTA when requested
+        fasta_compact = proj.alignment.export_fasta(by_id, line_width=80, use_full_length=False)
+        assert fasta_compact.splitlines()[1] == "-XXX---xxx--"
+
+        # Export DOCX puts [start_res_num] before the non-linear block:
+        # col 7 is prot_pos 7 -> st1 full_length 1-based = 5 + 7 + 1 = 13 -> [13]; st2 seq_num = 8 -> [ 8]
+        docx_out = tmp_path / "nl_fig.docx"
+        export_alignment_docx(proj, docx_out, DocxExportOptions(use_full_length_numbering=True))
+        doc = Document(str(docx_out))
+        p_st1 = next(p for p in doc.paragraphs if p.text.startswith(f"{st1.name}\t"))
+        p_st2 = next(p for p in doc.paragraphs if p.text.startswith(f"{st2.name}\t"))
+        assert "[13]" in p_st1.text
+        assert "[ 8]" in p_st2.text or "[8]" in p_st2.text
+        assert any("non-linear block" in p.text for p in doc.paragraphs)
+
+        # Save/load roundtrip preserves nonlinear_mask
+        pz = tmp_path / "nl.prometeus"
+        save_project(proj, pz)
+        reloaded = load_project(pz)
+        assert reloaded.alignment.all_figure_blocks() == [(1, 4, False), (7, 10, True)]
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_fasta_full_length_with_internal_loop_and_docx_ignores_nonlinear_blocks(tmp_path: Path) -> None:
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        # 12 residues in PDB: AFDKAFDKAFDK
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "evo_like.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "perm_like.pdb")[0]
+
+        # st1 full-length: 10 N-term + AFDK + 4 loop (PPPP) + AFDKAFDK + 7 C-term = 33 aa
+        fl1 = "NNNNNNNNNN" + "AFDK" + "PPPP" + "AFDKAFDK" + "CCCCCCC"
+        st1.full_length_sequence = fl1
+        st1.full_length_map = [10, 11, 12, 13] + [18 + i for i in range(8)]
+
+        # st2 full-length: 3 N-term + 12 aa + 5 C-term = 20 aa
+        fl2 = "QQQ" + "".join(st2.residues[i].one_letter for i in st2.protein_residue_indices) + "RRRRR"
+        st2.full_length_sequence = fl2
+        st2.full_length_map = [3 + i for i in range(12)]
+
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        # Shift st1 col 2..end right by 3 gaps so st2 has residues at cols 0..1 (in front of st1's first residue)
+        # Wait: shift st1 prefix 0..end? Actually shift whole st1 right by 3 cols -> cols 0..2 are None in st1, active in st2!
+        proj.alignment.shift_whole_row(0, 3)
+        # Alignment cols (width 15):
+        # st2: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -, -, -]
+        # st1: [-, -, -, 0, 1, 2, 3, 4, 5, 6, 7,  8,  9, 10, 11]
+        # Mark blocks:
+        #  - blue 'x' at [0..2) (empty in st1, non-empty in st2)
+        #  - green 'X' at [4..6) (first residue in st1 here is prot_pos=1 -> fl_idx=11, so 11 aa precede it in fl1!)
+        #  - blue 'x' at [6..8) (between green X blocks)
+        #  - green 'X' at [8..11) (in st1 prot_pos=5..7 -> fl_idx=19..21; gap since col 5 fl_idx=12 is 19-12-1=6 incl loop PPPP)
+        #  - blue 'x' at [12..14) (trailing non-linear block after last X block; C-term of st1 after last X fl_idx=21 is 33-1-21 = 11)
+        proj.alignment.set_nonlinear_columns(range(0, 2), True)
+        proj.alignment.set_figure_columns(range(4, 6), True)
+        proj.alignment.set_nonlinear_columns(range(6, 8), True)
+        proj.alignment.set_figure_columns(range(8, 11), True)
+        proj.alignment.set_nonlinear_columns(range(12, 14), True)
+
+        by_id = {s.id: s for s in proj.structures}
+        fasta = proj.alignment.export_fasta(by_id, line_width=0)
+        recs = {}
+        cur_h = None
+        for line in fasta.splitlines():
+            if line.startswith(">"):
+                cur_h = line[1:].strip()
+                recs[cur_h] = ""
+            elif cur_h is not None:
+                recs[cur_h] += line.strip()
+
+        assert "sele" in recs
+        assert len(recs["sele"]) == len(recs[st1.name]) == len(recs[st2.name])
+        assert recs[st1.name].replace("-", "") == fl1
+        assert recs[st2.name].replace("-", "") == fl2
+        assert recs["sele"].count("X") == 5 and recs["sele"].count("x") == 6
+
+        docx_out = tmp_path / "ignore_nl.docx"
+        export_alignment_docx(proj, docx_out, DocxExportOptions(use_full_length_numbering=True))
+        doc = Document(str(docx_out))
+        p_st1 = next(p for p in doc.paragraphs if p.text.startswith(f"{st1.name}\t"))
+        p_st2 = next(p for p in doc.paragraphs if p.text.startswith(f"{st2.name}\t"))
+
+        # st1: before col 4 (fl_idx=11) -> "(11)"; between block [4,6) (last fl_idx=12) and [8,11) (first fl_idx=19) -> "( 6)" or "(6)";
+        # after block [8,11) (last fl_idx=21) to end (len=33) -> "(11)"
+        assert "(11)" in p_st1.text
+        assert "( 6)" in p_st1.text or "(6)" in p_st1.text
+        assert p_st1.text.endswith("(11)")
+        # st2 starts at col 4 (prot_pos=4 -> fl_idx=7) for first X block -> "( 7)" or "(7)"
+        assert "( 7)" in p_st2.text or "(7)" in p_st2.text
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_standalone_prometeus_draw_msa_script(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+    from docx import Document
+    from docx.enum.section import WD_ORIENT
+    from docx.enum.text import WD_COLOR_INDEX
+    from docx.shared import Pt, RGBColor
+    from tests.conftest import build_synthetic_pdb_text
+
+    app = QApplication.instance() or QApplication([])
+    proj = ProjectState()
+    win = MainWindow(proj)
+    try:
+        pdb_txt = build_synthetic_pdb_text(num_res_chain_a=12, include_ligand=False)
+        st1 = load_structures_from_bytes(pdb_txt.encode(), "evo_like.pdb")[0]
+        st2 = load_structures_from_bytes(pdb_txt.encode(), "perm_like.pdb")[0]
+
+        fl1 = "NNNNNNNNNN" + "AFDK" + "PPPP" + "AFDKAFDK" + "CCCCCCC"
+        st1.full_length_sequence = fl1
+        st1.full_length_map = [10, 11, 12, 13] + [18 + i for i in range(8)]
+
+        fl2 = "QQQ" + "".join(st2.residues[i].one_letter for i in st2.protein_residue_indices) + "RRRRR"
+        st2.full_length_sequence = fl2
+        st2.full_length_map = [3 + i for i in range(12)]
+
+        proj.execute(AddStructuresCommand([st1, st2]), topic="all")
+        proj.alignment.shift_whole_row(0, 3)
+        proj.alignment.set_nonlinear_columns(range(0, 2), True)
+        proj.alignment.set_figure_columns(range(4, 6), True)
+        proj.alignment.set_nonlinear_columns(range(6, 8), True)
+        proj.alignment.set_figure_columns(range(8, 11), True)
+        proj.alignment.set_nonlinear_columns(range(12, 14), True)
+
+        by_id = {s.id: s for s in proj.structures}
+        fasta_txt = proj.alignment.export_fasta(by_id, line_width=0)
+    finally:
+        win.close()
+        app.processEvents()
+
+    # Parse exported FASTA to inject an SSE row and an external homolog outside Prometeus
+    lines = fasta_txt.splitlines()
+    assert lines[0] == ">sele"
+    sele_seq = lines[1]
+    n_cols = len(sele_seq)
+
+    # Locate 1-based FASTA column of st1's first 'F' inside block 'X' for catalytic test
+    st1_seq = lines[3]
+    assert lines[2] == f">{st1.name}"
+    first_x_col = sele_seq.index("X")
+    cat_col_0 = next(c for c in range(first_x_col, n_cols) if sele_seq[c] in ("X", "x") and st1_seq[c] == "F")
+    cat_col_1 = cat_col_0 + 1
+
+    sse_seq = "".join("H" if ch == "X" else ("E" if ch == "x" else "-") for ch in sele_seq)
+    extra_seq = "".join("F" if c == cat_col_0 else ("A" if sele_seq[c] in ("X", "x") else "-") for c in range(n_cols))
+
+    extended_lines = [
+        ">sele",
+        sele_seq,
+        ">sse",
+        sse_seq,
+        *lines[2:],
+        ">ExtraHomolog added externally",
+        extra_seq,
+    ]
+    fasta_path = tmp_path / "extended_aln.fasta"
+    fasta_path.write_text("\n".join(extended_lines) + "\n", encoding="utf-8")
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "prometeus_draw_msa.py"
+    assert script_path.is_file()
+
+    # Clear PYTHONPATH to prove zero dependency on prometeus or PySide6
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env["PYTHONPATH"] = ""
+
+    docx_path = tmp_path / "standalone_fig.docx"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "-i",
+            str(fasta_path),
+            "-o",
+            str(docx_path),
+            "-T",
+            "0.75",
+            "-g",
+            "-c",
+            f"{cat_col_1}:F",
+            "--landscape",
+            "--font-size",
+            "7.0",
+        ],
+        cwd=str(tmp_path),
+        env=clean_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "3 sequences" in proc.stdout
+
+    doc = Document(str(docx_path))
+    assert doc.sections[-1].orientation == WD_ORIENT.LANDSCAPE
+    assert doc.styles["Normal"].font.size == Pt(7.0)
+
+    p_sse = next(p for p in doc.paragraphs if p.text.startswith("sse\t"))
+    assert "H" in p_sse.text and "E" in p_sse.text
+    p_st1 = next(p for p in doc.paragraphs if p.text.startswith(f"{st1.name}\t"))
+    p_st2 = next(p for p in doc.paragraphs if p.text.startswith(f"{st2.name}\t"))
+    p_ext = next(p for p in doc.paragraphs if p.text.startswith("ExtraHomolog\t"))
+    assert any(p.text.startswith("hydroph\t") for p in doc.paragraphs)
+    assert any(p.text.startswith("polar\t") for p in doc.paragraphs)
+    assert any("Threshold used: 0.75" in p.text and "non-linear block" in p.text for p in doc.paragraphs)
+
+    # st1 linear counts match Prometeus exactly (ignoring 'x' blocks)
+    assert "(11)" in p_st1.text
+    assert "( 6)" in p_st1.text or "(6)" in p_st1.text
+    assert p_st1.text.endswith("(11)")
+    assert "( 7)" in p_st2.text or "(7)" in p_st2.text
+
+    # Non-linear [n] markers are bold blue on all 3 proteins including ExtraHomolog
+    for p in (p_st1, p_st2, p_ext):
+        nl_runs = [r for r in p.runs if r.text.startswith("[") and r.text.endswith("]")]
+        assert nl_runs
+        assert all(r.font.bold and r.font.color.rgb == RGBColor(29, 78, 216) for r in nl_runs)
+
+    # Catalytic column F receives black highlight + white bold text
+    cat_runs = [r for r in p_st1.runs if r.text == "F" and r.font.highlight_color == WD_COLOR_INDEX.BLACK]
+    assert cat_runs and cat_runs[0].font.bold and cat_runs[0].font.color.rgb == RGBColor(255, 255, 255)
+
+    # Also test black-and-white (-b) mode
+    bw_docx = tmp_path / "standalone_bw.docx"
+    subprocess.run(
+        [sys.executable, str(script_path), str(fasta_path), "-o", str(bw_docx), "-b", "-c", f"{cat_col_1}:F"],
+        cwd=str(tmp_path),
+        env=clean_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    doc_bw = Document(str(bw_docx))
+    p_st1_bw = next(p for p in doc_bw.paragraphs if p.text.startswith(f"{st1.name}\t"))
+    assert not any(
+        r.font.highlight_color in (WD_COLOR_INDEX.YELLOW, WD_COLOR_INDEX.GRAY_50) for r in p_st1_bw.runs
+    )
+    assert any(r.font.highlight_color == WD_COLOR_INDEX.BLACK for r in p_st1_bw.runs)

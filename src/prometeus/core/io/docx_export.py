@@ -84,46 +84,142 @@ def _first_mapped_in_slice(
     return None
 
 
+def _first_mapped_in_linear_blocks(
+    st: ProteinStructure,
+    cells: list[int | None],
+    block_items: list[tuple[int, int, bool]],
+    indices,
+    *,
+    reverse: bool = False,
+) -> int | None:
+    """Scan only linear (`X`, `is_nl=False`) blocks in `indices` for a mapped full-length index."""
+    for idx in indices:
+        b0, b1, is_nl = block_items[idx]
+        if is_nl:
+            continue
+        fl_idx = _first_mapped_in_slice(st, cells, b0, b1, reverse=reverse)
+        if fl_idx is not None:
+            return fl_idx
+    return None
+
+
+def _block_has_residue(st: ProteinStructure, cells: list[int | None], b0: int, b1: int) -> bool:
+    """Return True if at least one column in `[b0, b1)` holds a valid protein residue."""
+    n_prot = len(st.protein_residue_indices)
+    for c in range(max(0, b0), min(len(cells), b1)):
+        pos = cells[c]
+        if pos is not None and 0 <= pos < n_prot:
+            return True
+    return False
+
+
 def _gap_residue_count(
     st: ProteinStructure,
     cells: list[int | None],
-    blocks: list[tuple[int, int]],
+    block_items: list[tuple[int, int, bool]],
     gap_idx: int,
     n_cols: int,
     use_full_length: bool,
 ) -> int:
-    """Return unprinted residue count for gap slot `gap_idx` (0..len(blocks))."""
-    num_blocks = len(blocks)
-    g_start = 0 if gap_idx == 0 else blocks[gap_idx - 1][1]
-    g_end = n_cols if gap_idx == num_blocks else blocks[gap_idx][0]
-    slice_count = sum(1 for c in cells[g_start:g_end] if c is not None)
-
-    if (
-        not use_full_length
-        or st.full_length_sequence is None
-        or st.full_length_map is None
-        or len(st.full_length_map) != len(st.protein_residue_indices)
-    ):
-        return slice_count
-
-    fl_len = len(st.full_length_sequence)
-    if gap_idx == 0:
-        first_fl = _first_mapped_in_slice(st, cells, blocks[0][0], n_cols, reverse=False)
-        if first_fl is not None:
-            return max(0, first_fl)
-        return slice_count
+    """Return unprinted residue count for linear gap slot `gap_idx`, ignoring non-linear ('x') blocks."""
+    num_blocks = len(block_items)
+    n_prot = len(st.protein_residue_indices)
+    can_fl = (
+        use_full_length
+        and st.full_length_sequence is not None
+        and st.full_length_map is not None
+        and len(st.full_length_map) == n_prot
+    )
 
     if gap_idx == num_blocks:
-        last_fl = _first_mapped_in_slice(st, cells, 0, blocks[-1][1], reverse=True)
-        if last_fl is not None:
-            return max(0, fl_len - 1 - last_fl)
-        return slice_count
+        last_nonempty_x = next(
+            (
+                k
+                for k in range(num_blocks - 1, -1, -1)
+                if not block_items[k][2] and _block_has_residue(st, cells, block_items[k][0], block_items[k][1])
+            ),
+            None,
+        )
+        if last_nonempty_x is None:
+            return 0
+        if can_fl:
+            last_fl = _first_mapped_in_linear_blocks(
+                st,
+                cells,
+                block_items,
+                range(last_nonempty_x, -1, -1),
+                reverse=True,
+            )
+            if last_fl is not None:
+                return max(0, len(st.full_length_sequence) - 1 - last_fl)
+        return sum(
+            1
+            for c in cells[block_items[last_nonempty_x][1] : n_cols]
+            if c is not None and 0 <= c < n_prot
+        )
 
-    prev_fl = _first_mapped_in_slice(st, cells, 0, blocks[gap_idx - 1][1], reverse=True)
-    next_fl = _first_mapped_in_slice(st, cells, blocks[gap_idx][0], n_cols, reverse=False)
-    if prev_fl is not None and next_fl is not None and next_fl > prev_fl:
-        return max(0, next_fl - prev_fl - 1)
+    cur_b0, cur_b1, _ = block_items[gap_idx]
+    if not _block_has_residue(st, cells, cur_b0, cur_b1):
+        return 0
+
+    prev_nonempty_x = next(
+        (
+            k
+            for k in range(gap_idx - 1, -1, -1)
+            if not block_items[k][2] and _block_has_residue(st, cells, block_items[k][0], block_items[k][1])
+        ),
+        None,
+    )
+    g_start = 0 if prev_nonempty_x is None else block_items[prev_nonempty_x][1]
+    slice_count = sum(1 for c in cells[g_start:cur_b0] if c is not None and 0 <= c < n_prot)
+
+    if can_fl:
+        cur_first_fl = _first_mapped_in_slice(st, cells, cur_b0, cur_b1, reverse=False)
+        if cur_first_fl is not None:
+            if prev_nonempty_x is None:
+                return max(0, cur_first_fl)
+            prev_fl = _first_mapped_in_linear_blocks(
+                st,
+                cells,
+                block_items,
+                range(prev_nonempty_x, -1, -1),
+                reverse=True,
+            )
+            if prev_fl is None:
+                return max(0, cur_first_fl)
+            if cur_first_fl > prev_fl:
+                return max(0, cur_first_fl - prev_fl - 1)
     return slice_count
+
+
+def _block_first_residue_number(
+    st: ProteinStructure,
+    cells: list[int | None],
+    b0: int,
+    b1: int,
+    use_full_length: bool,
+) -> int | None:
+    """Return 1-based sequence number of the first non-gap residue inside `[b0, b1)`."""
+    n_prot = len(st.protein_residue_indices)
+    n_res = len(st.residues)
+    can_fl = (
+        use_full_length
+        and st.full_length_sequence is not None
+        and st.full_length_map is not None
+        and len(st.full_length_map) == n_prot
+    )
+    for c in range(max(0, b0), min(len(cells), b1)):
+        pos = cells[c]
+        if pos is None or not (0 <= pos < n_prot):
+            continue
+        if can_fl:
+            fl_idx = st.full_length_map[pos]
+            if fl_idx is not None:
+                return int(fl_idx) + 1
+        r_idx = st.protein_residue_indices[pos]
+        if 0 <= r_idx < n_res:
+            return int(st.residues[r_idx].seq_num)
+    return None
 
 
 def export_alignment_docx(
@@ -139,9 +235,11 @@ def export_alignment_docx(
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    blocks = aln.figure_blocks()
-    if not blocks and n_cols > 0:
-        blocks = [(0, n_cols)]
+    block_items = aln.all_figure_blocks()
+    if not block_items and n_cols > 0:
+        block_items = [(0, n_cols, False)]
+    blocks = [(b0, b1) for b0, b1, _nl in block_items]
+    has_nonlinear = any(nl for _, _, nl in block_items)
 
     seq_rows: list[tuple[ProteinStructure, list[int | None]]] = []
     for row in aln.rows:
@@ -159,11 +257,17 @@ def export_alignment_docx(
             and st.full_length_map is not None
             and len(st.full_length_map) == len(st.protein_residue_indices)
         )
+        n_prot = len(st.protein_residue_indices)
+        n_res = len(st.residues)
         for pos in cells:
-            if pos is None:
+            if pos is None or not (0 <= pos < n_prot):
                 chars.append("-")
             else:
-                res = st.residues[st.protein_residue_indices[pos]]
+                r_idx = st.protein_residue_indices[pos]
+                if not (0 <= r_idx < n_res):
+                    chars.append("-")
+                    continue
+                res = st.residues[r_idx]
                 ch = res.one_letter
                 if use_fl:
                     fl_idx = st.full_length_map[pos]
@@ -172,19 +276,26 @@ def export_alignment_docx(
                 chars.append(ch)
         row_chars.append(chars)
 
-    # Gap digit widths across all gap slots (including N-term=0 and C-term=len(blocks))
+    # Slot widths across all blocks (counts in brackets for linear gaps, first residue number for non-linear blocks)
     num_gap_slots = len(blocks) + 1
-    gap_counts: list[list[int]] = []
+    slot_values: list[list[tuple[int | None, bool]]] = []
     gap_widths = [1] * num_gap_slots
     for st, cells in seq_rows:
-        counts = [
-            _gap_residue_count(st, cells, blocks, g_i, n_cols, opts.use_full_length_numbering)
-            for g_i in range(num_gap_slots)
-        ]
-        gap_counts.append(counts)
-        for g_i, cnt in enumerate(counts):
-            if cnt > 0:
-                gap_widths[g_i] = max(gap_widths[g_i], len(str(cnt)))
+        row_slots: list[tuple[int | None, bool]] = []
+        for g_i in range(num_gap_slots):
+            is_nl_slot = g_i < len(block_items) and block_items[g_i][2]
+            if is_nl_slot:
+                b0, b1, _ = block_items[g_i]
+                val = _block_first_residue_number(st, cells, b0, b1, opts.use_full_length_numbering)
+                row_slots.append((val, True))
+                if val is not None:
+                    gap_widths[g_i] = max(gap_widths[g_i], len(str(val)))
+            else:
+                cnt = _gap_residue_count(st, cells, block_items, g_i, n_cols, opts.use_full_length_numbering)
+                row_slots.append((cnt, False))
+                if cnt > 0:
+                    gap_widths[g_i] = max(gap_widths[g_i], len(str(cnt)))
+        slot_values.append(row_slots)
 
     # Conservation indices across block columns (identical logic to draw_msa.py)
     hindex: dict[int, float] = {}
@@ -259,10 +370,12 @@ def export_alignment_docx(
                 for c in range(b0, b1):
                     pos = ref_row_cells[c] if c < len(ref_row_cells) else None
                     ss_ch = " "
-                    if pos is not None:
-                        res = ref_struct.residues[ref_struct.protein_residue_indices[pos]]
-                        if res.sec_struct in ("H", "E"):
-                            ss_ch = res.sec_struct
+                    if pos is not None and 0 <= pos < len(ref_struct.protein_residue_indices):
+                        r_idx = ref_struct.protein_residue_indices[pos]
+                        if 0 <= r_idx < len(ref_struct.residues):
+                            res = ref_struct.residues[r_idx]
+                            if res.sec_struct in ("H", "E"):
+                                ss_ch = res.sec_struct
                     ru = p_sse.add_run(ss_ch)
                     ru.font.bold = True
                     if ss_ch == "H":
@@ -275,9 +388,16 @@ def export_alignment_docx(
         p = document.add_paragraph(st.name)
         p.add_run("\t")
         for g_i in range(num_gap_slots):
-            cnt = gap_counts[row_i][g_i]
-            if cnt > 0:
-                p.add_run("(" + str(cnt).rjust(gap_widths[g_i]) + ")")
+            slot_val, is_nl_slot = slot_values[row_i][g_i]
+            if is_nl_slot:
+                if slot_val is not None:
+                    ru_nl = p.add_run("[" + str(slot_val).rjust(gap_widths[g_i]) + "]")
+                    ru_nl.font.color.rgb = RGBColor(29, 78, 216)
+                    ru_nl.font.bold = True
+                else:
+                    p.add_run("-" * (gap_widths[g_i] + 2))
+            elif slot_val is not None and slot_val > 0:
+                p.add_run("(" + str(slot_val).rjust(gap_widths[g_i]) + ")")
             else:
                 p.add_run("-" * (gap_widths[g_i] + 2))
 
@@ -287,7 +407,13 @@ def export_alignment_docx(
                     ch = chars[c] if c < len(chars) else "-"
                     ru = p.add_run(ch)
                     pos = cells[c] if c < len(cells) else None
-                    res_idx = st.protein_residue_indices[pos] if pos is not None else None
+                    res_idx = (
+                        st.protein_residue_indices[pos]
+                        if pos is not None and 0 <= pos < len(st.protein_residue_indices)
+                        else None
+                    )
+                    if res_idx is not None and not (0 <= res_idx < len(st.residue_states)):
+                        res_idx = None
 
                     is_cat = False
                     if c in cat_map and ch in cat_map[c]:
@@ -330,6 +456,8 @@ def export_alignment_docx(
     legend_text = f"Threshold used: {opts.threshold:.2f}"
     if opts.use_full_length_numbering and fl_names:
         legend_text += f" | Full-length numbering: {', '.join(fl_names)}"
+    if has_nonlinear:
+        legend_text += " | [n] = first residue number of non-linear block"
     document.add_paragraph(legend_text, style="legend")
 
     document.save(str(dest))

@@ -7,6 +7,10 @@ from pathlib import Path
 import sys
 
 import numpy as np
+try:
+    import shiboken6
+except ImportError:  # pragma: no cover
+    shiboken6 = None
 from PySide6.QtCore import QEvent, QTimer, Qt, QUrl
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
@@ -140,6 +144,7 @@ class MainWindow(QMainWindow):
         self.canvas.atomColorClicked.connect(self._on_canvas_color_click)
         self.canvas.atomDisplayClicked.connect(self._on_canvas_display_click)
         self.canvas.atomSuperposeClicked.connect(self._on_canvas_superpose_click)
+        self.canvas.residueClicked.connect(self._on_canvas_residue_clicked)
         self.canvas.selectionChanged.connect(
             lambda: (
                 self.sequence_win.canvas.viewport().update(),
@@ -172,6 +177,7 @@ class MainWindow(QMainWindow):
         self.sequence_win.figureModeRequested.connect(self._enter_figure_mode)
         self.sequence_win.fitBySelectionRequested.connect(self.fit_by_selection)
         self.sequence_win.figureMaskChanged.connect(self.canvas.update_hud)
+        self.sequence_win.residueClicked.connect(self._on_sequence_residue_clicked)
         self.sequence_win.canvas.structureSuperposeClicked.connect(self._on_sequence_superpose_click)
         self.control_panel.resetPivotRequested.connect(self.canvas.reset_pivot_to_center_of_mass)
         self.control_panel.fitViewRequested.connect(self.canvas.fit_view)
@@ -494,7 +500,9 @@ class MainWindow(QMainWindow):
 
         # Only intercept when one of our app windows is active (or None in headless unit tests)
         active_win = QApplication.activeWindow()
-        own_windows = {w for w in (self, self.sequence_win, self.control_panel, self._active_popup) if w is not None}
+        own_windows = {
+            w for w in (self, self.sequence_win, self.control_panel, self._get_active_popup()) if w is not None
+        }
         if active_win is not None and active_win not in own_windows:
             return False
 
@@ -596,15 +604,32 @@ class MainWindow(QMainWindow):
     # Mode & Popup Actions
     # ------------------------------------------------------------------
 
-    def _close_active_popup(self) -> None:
-        if self._active_popup is not None:
-            popup = self._active_popup
+    def _get_active_popup(self) -> QWidget | None:
+        popup = self._active_popup
+        if popup is None:
+            return None
+        if shiboken6 is not None and not shiboken6.isValid(popup):
             self._active_popup = None
-            popup.close()
+            return None
+        return popup
+
+    def _clear_popup_ref(self, popup: QWidget | None = None) -> None:
+        if self._active_popup is None:
+            return
+        if popup is None or self._active_popup is popup or (shiboken6 is not None and not shiboken6.isValid(self._active_popup)):
+            self._active_popup = None
+
+    def _close_active_popup(self) -> None:
+        popup = self._get_active_popup()
+        self._active_popup = None
+        if popup is not None:
+            try:
+                popup.close()
+            except RuntimeError:
+                pass
 
     def _on_popup_destroyed(self, obj=None) -> None:
-        if self._active_popup is obj:
-            self._active_popup = None
+        self._clear_popup_ref(obj if obj is self._active_popup else None)
 
     def _exit_to_navigate(self) -> None:
         self._close_active_popup()
@@ -639,6 +664,7 @@ class MainWindow(QMainWindow):
         popup = ColorMatrixPopup(selection_count=len(self.project.selected_residues), parent=self)
         popup.colorSelected.connect(self._on_popup_color_chosen)
         popup.cancelled.connect(self._exit_to_navigate)
+        popup.closed.connect(lambda p=popup: self._clear_popup_ref(p))
         popup.destroyed.connect(self._on_popup_destroyed)
         self._active_popup = popup
         popup.popup_at_cursor()
@@ -779,6 +805,7 @@ class MainWindow(QMainWindow):
         )
         popup.aspectSelected.connect(self._on_display_aspect_chosen)
         popup.cancelled.connect(self._exit_to_navigate)
+        popup.closed.connect(lambda p=popup: self._clear_popup_ref(p))
         popup.destroyed.connect(self._on_popup_destroyed)
         self._active_popup = popup
         popup.popup_at_cursor()
@@ -797,12 +824,44 @@ class MainWindow(QMainWindow):
                 topic="display",
             )
 
+    def _scroll_control_panel_to_residue(
+        self,
+        structure_id: str,
+        residue_idx: int,
+        *,
+        allow_switch_structure: bool = True,
+    ) -> None:
+        if (
+            allow_switch_structure
+            and structure_id != self.project.active_structure_id
+            and self.project.structure_by_id(structure_id) is not None
+        ):
+            self.project.active_structure_id = structure_id
+            self.sequence_win.canvas.viewport().update()
+            self.control_panel.refresh()
+        self.control_panel.scroll_to_residue(structure_id, residue_idx)
+
+    def _on_canvas_residue_clicked(self, sid: str, res_idx: int) -> None:
+        self._scroll_control_panel_to_residue(
+            sid,
+            res_idx,
+            allow_switch_structure=(self.project.mode != InteractionMode.MARK),
+        )
+
+    def _on_sequence_residue_clicked(self, sid: str, res_idx: int) -> None:
+        self._scroll_control_panel_to_residue(
+            sid,
+            res_idx,
+            allow_switch_structure=(self.project.mode not in (InteractionMode.MARK, InteractionMode.SUPERPOSE)),
+        )
+
     def _on_canvas_color_click(self, sid: str, res_idx: int) -> None:
         self._pending_dirty_struct_ids = {sid}
         self.project.execute(
             ColorResiduesCommand([(sid, res_idx)], self.project.active_color, "Color residue"),
             topic="color",
         )
+        self._scroll_control_panel_to_residue(sid, res_idx, allow_switch_structure=True)
 
     def _on_canvas_display_click(self, sid: str, res_idx: int) -> None:
         visible = self.project.mode == InteractionMode.DISPLAY
@@ -811,6 +870,7 @@ class MainWindow(QMainWindow):
             VisibilityCommand([(sid, res_idx)], aspect, visible, f"{'Show' if visible else 'Hide'} {aspect}"),
             topic="display",
         )
+        self._scroll_control_panel_to_residue(sid, res_idx, allow_switch_structure=True)
 
     def _clear_selection(self) -> None:
         self.project.selected_residues.clear()
@@ -851,7 +911,7 @@ class MainWindow(QMainWindow):
         self.sequence_win.raise_()
         self.sequence_win.canvas.sync_scrollbars()
         self._update_status_indicators()
-        self.statusBar().showMessage("Figure [f]: click/drag squares above alignment to mark DOCX figure blocks")
+        self.statusBar().showMessage("Figure [f]: click/drag green [X] or blue [x] (non-linear) squares above alignment")
 
     def fit_by_selection(self) -> None:
         """Superpose marked mobile structures onto the (*) reference using marked residues (Kabsch RMSD)."""
@@ -916,7 +976,12 @@ class MainWindow(QMainWindow):
                 for c in range(n_c):
                     r_pos = ref_cells[c]
                     m_pos = mob_cells[c]
-                    if r_pos is None or m_pos is None:
+                    if (
+                        r_pos is None
+                        or m_pos is None
+                        or not (0 <= r_pos < len(ref_st.protein_residue_indices))
+                        or not (0 <= m_pos < len(st.protein_residue_indices))
+                    ):
                         continue
                     r_ridx = ref_st.protein_residue_indices[r_pos]
                     m_ridx = st.protein_residue_indices[m_pos]
@@ -1146,6 +1211,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Click either Green or Orange structure to align it onto the other via TM-align")
 
     def _on_canvas_superpose_click(self, sid: str, _res_idx: int, atom_idx: int) -> None:
+        self._scroll_control_panel_to_residue(sid, _res_idx, allow_switch_structure=False)
         sup = self.project.superpose
         if sup.struct1_id is None:
             sup.struct1_id = sid
@@ -1342,13 +1408,29 @@ class MainWindow(QMainWindow):
     def _transfer_tm_alignment(self) -> None:
         info = self.project.superpose.last_tm_result
         if not info:
+            self.tm_banner.setVisible(False)
+            return
+        mob_st = self.project.structure_by_id(info["mobile_id"])
+        tgt_st = self.project.structure_by_id(info["target_id"])
+        if mob_st is None or tgt_st is None:
+            self.tm_banner.setVisible(False)
+            return
+        mob_cells = info["aligned_mobile_cells"]
+        tgt_cells = info["aligned_target_cells"]
+        if (
+            any(c is not None and not (0 <= c < len(mob_st.protein_residue_indices)) for c in mob_cells)
+            or any(c is not None and not (0 <= c < len(tgt_st.protein_residue_indices)) for c in tgt_cells)
+        ):
+            self.project.superpose.last_tm_result = None
+            self.tm_banner.setVisible(False)
+            self.statusBar().showMessage("Cached TM-align no longer matches edited residues; re-run TM-align", 5000)
             return
         before = self.project.alignment.to_snapshot()
         self.project.alignment.apply_pairwise_alignment(
             info["mobile_id"],
             info["target_id"],
-            info["aligned_mobile_cells"],
-            info["aligned_target_cells"],
+            mob_cells,
+            tgt_cells,
         )
         after = self.project.alignment.to_snapshot()
         self.project.alignment.restore_snapshot(before)
@@ -1904,10 +1986,16 @@ class MainWindow(QMainWindow):
         if topic == "all":
             self.canvas.invalidate_pick_cache()
             self.canvas.mark_geometry_dirty(structure_ids=None)
+            if self.project.superpose.last_tm_result is None:
+                self.tm_banner.setVisible(False)
             self.sequence_win.refresh()
             self.control_panel.refresh()
 
     def closeEvent(self, event) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._close_active_popup()
         self.sequence_win.close()
         self.control_panel.close()
         super().closeEvent(event)

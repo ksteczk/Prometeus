@@ -3,15 +3,36 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 import sys
 import time
+import traceback
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
 from prometeus import __version__
+
+
+def _install_crash_logger() -> None:
+    """Append unhandled Python tracebacks to ~/.prometeus/crash.log for diagnostics."""
+    orig_hook = sys.excepthook
+
+    def _hook(exc_type, exc_value, exc_tb):
+        try:
+            log_path = Path.home() / ".prometeus" / "crash.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            body = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(f"--- {stamp} (Prometeus {__version__}) ---\n{body}\n")
+        except Exception:
+            pass
+        orig_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _hook
 
 
 def _configure_opengl_format() -> None:
@@ -95,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     t0 = time.monotonic()
+    _install_crash_logger()
     splash = PrometeusSplashScreen()
     splash.show()
     splash.set_progress(0.15, "Loading OpenGL context & shaders...")

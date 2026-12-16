@@ -75,6 +75,7 @@ def save_project(project: ProjectState, path: str | Path, camera_state: dict | N
             for r in project.alignment.rows
         ],
         "figure_mask": list(project.alignment.figure_mask),
+        "nonlinear_mask": list(project.alignment.nonlinear_mask),
     }
 
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -145,9 +146,13 @@ def load_project(path: str | Path) -> ProjectState:
     ]
     raw_mask = manifest.get("figure_mask")
     fig_mask = [bool(v) for v in raw_mask] if isinstance(raw_mask, list) else None
-    project.alignment = AlignmentModel(rows, figure_mask=fig_mask)
+    raw_nl_mask = manifest.get("nonlinear_mask")
+    nl_mask = [bool(v) for v in raw_nl_mask] if isinstance(raw_nl_mask, list) else None
+    project.alignment = AlignmentModel(rows, figure_mask=fig_mask, nonlinear_mask=nl_mask)
     # Ensure any structure not in alignment gets added
     for st in project.structures:
         project.alignment.add_structure(st)
+    # Repair any stale/out-of-range residue indices (e.g. from older saved projects)
+    project.alignment.sanitize_for_structures(project.structures)
 
     return project

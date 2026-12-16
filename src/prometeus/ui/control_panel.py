@@ -82,6 +82,8 @@ class ControlPanelWindow(QWidget):
         self._mark_anchor_base: set[tuple[str, int]] = set()
         self._mark_base_selection: set[tuple[str, int]] = set()
         self._struct_reorder_from_row: int | None = None
+        self._res_idx_to_row: dict[int, int] = {}
+        self._lig_idx_to_row: dict[int, int] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -468,6 +470,8 @@ class ControlPanelWindow(QWidget):
 
     def _populate_residues_and_ligands(self) -> None:
         st = self._active_structure()
+        self._res_idx_to_row.clear()
+        self._lig_idx_to_row.clear()
         if st is None:
             self._rendered_active_id = None
             self.lbl_res_title.setText("Residues (no structure loaded)")
@@ -482,6 +486,7 @@ class ControlPanelWindow(QWidget):
         self.lbl_res_title.setText(f"Residues — {st.name} (click Cα/BB/SC/Col header)")
         self.res_table.setRowCount(len(st.protein_residue_indices))
         for row_i, r_idx in enumerate(st.protein_residue_indices):
+            self._res_idx_to_row[r_idx] = row_i
             res = st.residues[r_idx]
             rs = st.residue_states[r_idx]
 
@@ -511,6 +516,7 @@ class ControlPanelWindow(QWidget):
 
         self.lig_table.setRowCount(len(st.ligand_residue_indices))
         for row_i, r_idx in enumerate(st.ligand_residue_indices):
+            self._lig_idx_to_row[r_idx] = row_i
             res = st.residues[r_idx]
             rs = st.residue_states[r_idx]
             it_ch = QTableWidgetItem(res.chain_id)
@@ -534,6 +540,35 @@ class ControlPanelWindow(QWidget):
     # ------------------------------------------------------------------
     # Handlers & Global Visibility Helpers
     # ------------------------------------------------------------------
+
+    def scroll_to_residue(self, structure_id: str, residue_idx: int) -> bool:
+        """Scroll the active residue/ligand table so *residue_idx* of *structure_id* is centered in view."""
+        st = self._active_structure()
+        if st is None or st.id != structure_id:
+            return False
+        if self._rendered_active_id != st.id:
+            self.refresh()
+        for s_row, s_it in enumerate(self.project.structures):
+            if s_it.id == structure_id:
+                name_it = self.struct_table.item(s_row, 1)
+                if name_it is not None:
+                    self.struct_table.scrollToItem(name_it, QAbstractItemView.EnsureVisible)
+                break
+        row_i = self._res_idx_to_row.get(residue_idx)
+        if row_i is not None and 0 <= row_i < self.res_table.rowCount():
+            it = self.res_table.item(row_i, 2)
+            if it is not None:
+                self.res_table.setCurrentCell(row_i, 2)
+                self.res_table.scrollToItem(it, QAbstractItemView.PositionAtCenter)
+                return True
+        lig_row = self._lig_idx_to_row.get(residue_idx)
+        if lig_row is not None and 0 <= lig_row < self.lig_table.rowCount():
+            it = self.lig_table.item(lig_row, 1)
+            if it is not None:
+                self.lig_table.setCurrentCell(lig_row, 1)
+                self.lig_table.scrollToItem(it, QAbstractItemView.PositionAtCenter)
+                return True
+        return False
 
     def show_only_active(self, structure_id: str | None = None) -> None:
         if not self.project.structures:

@@ -236,6 +236,7 @@ class MolCanvasWidget(QOpenGLWidget):
     atomColorClicked = Signal(str, int)         # (structure_id, residue_idx)
     atomDisplayClicked = Signal(str, int)       # (structure_id, residue_idx)
     atomSuperposeClicked = Signal(str, int, int)  # (structure_id, residue_idx, atom_idx)
+    residueClicked = Signal(str, int)           # (structure_id, residue_idx)
     selectionChanged = Signal()
     statusMessage = Signal(str)
     hoverInfoChanged = Signal(str)
@@ -598,6 +599,14 @@ class MolCanvasWidget(QOpenGLWidget):
         self.project.selected_residues = new_sel
         self.mark_geometry_dirty(structure_ids=set())
         self.selectionChanged.emit()
+        if new_sel:
+            active_id = self.project.active_structure_id
+            active_hits = sorted(r for s, r in new_sel if s == active_id)
+            if active_hits:
+                self.residueClicked.emit(active_id, active_hits[0])
+            else:
+                first_sid, first_r = next(iter(sorted(new_sel)))
+                self.residueClicked.emit(first_sid, first_r)
 
     # ------------------------------------------------------------------
     # Mouse & Wheel Events
@@ -765,6 +774,8 @@ class MolCanvasWidget(QOpenGLWidget):
                     elif not additive:
                         self.project.selected_residues.clear()
                     self.selectionChanged.emit()
+                    if hit is not None:
+                        self.residueClicked.emit(hit[0], hit[1])
                 self._is_lassoing = False
                 self._lasso_points.clear()
                 self.mark_geometry_dirty(structure_ids=None if mode == InteractionMode.MARK else set())

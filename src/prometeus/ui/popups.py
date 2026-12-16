@@ -34,6 +34,7 @@ class ColorMatrixPopup(QWidget):
 
     colorSelected = Signal(object, bool)  # (RGB | None, apply_to_selection)
     cancelled = Signal()
+    closed = Signal()
 
     def __init__(self, selection_count: int = 0, parent=None) -> None:
         super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
@@ -127,12 +128,17 @@ class ColorMatrixPopup(QWidget):
             return
         super().keyPressEvent(event)
 
+    def closeEvent(self, event) -> None:
+        self.closed.emit()
+        super().closeEvent(event)
+
 
 class DisplayModePopup(QWidget):
     """Floating aspect list popup triggered by 'd' (Display) or 'h' (Hide)."""
 
     aspectSelected = Signal(str, bool)  # (aspect_name, apply_to_selection)
     cancelled = Signal()
+    closed = Signal()
 
     _OPTIONS: tuple[tuple[str, str], ...] = (
         ("sidechain", "Sidechain"),
@@ -202,3 +208,7 @@ class DisplayModePopup(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.closed.emit()
+        super().closeEvent(event)

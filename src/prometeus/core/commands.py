@@ -272,6 +272,7 @@ class RemoveStructureCommand(Command):
         self._removed_struct: ProteinStructure | None = None
         self._removed_idx: int = -1
         self._before_align: list[tuple[str, list[int | None]]] | None = None
+        self._before_tm_result: dict | None = None
 
     def redo(self, project: ProjectState) -> None:
         if self._removed_struct is None:
@@ -281,11 +282,17 @@ class RemoveStructureCommand(Command):
                     self._removed_idx = idx
                     break
             self._before_align = project.alignment.to_snapshot()
+            self._before_tm_result = project.superpose.last_tm_result
         project.structures = [st for st in project.structures if st.id != self.structure_id]
         project.alignment.remove_structure(self.structure_id)
         project.selected_residues = {
             item for item in project.selected_residues if item[0] != self.structure_id
         }
+        if self._before_tm_result is not None and self.structure_id in (
+            self._before_tm_result.get("mobile_id"),
+            self._before_tm_result.get("target_id"),
+        ):
+            project.superpose.last_tm_result = None
 
     def undo(self, project: ProjectState) -> None:
         if self._removed_struct is not None:
@@ -293,6 +300,8 @@ class RemoveStructureCommand(Command):
             project.structures.insert(idx, self._removed_struct)
         if self._before_align is not None:
             project.alignment.restore_snapshot(self._before_align)
+        if self._before_tm_result is not None:
+            project.superpose.last_tm_result = self._before_tm_result
 
 
 class ReorderStructuresCommand(Command):
@@ -380,6 +389,7 @@ class DeleteResiduesCommand(Command):
         self._before_align: list[tuple[str, list[int | None]]] | None = None
         self._before_selected: set[tuple[str, int]] | None = None
         self._before_active_id: str | None = None
+        self._before_tm_result: dict | None = None
 
     def redo(self, project: ProjectState) -> None:
         from prometeus.core.io.structure_io import prune_structure_residues
@@ -389,6 +399,7 @@ class DeleteResiduesCommand(Command):
             self._before_align = project.alignment.to_snapshot()
             self._before_selected = set(project.selected_residues)
             self._before_active_id = project.active_structure_id
+            self._before_tm_result = project.superpose.last_tm_result
         else:
             project.alignment.restore_snapshot(self._before_align)
 
@@ -436,6 +447,11 @@ class DeleteResiduesCommand(Command):
         project.selected_residues.clear()
         if project.superpose.struct1_id in by_struct or project.superpose.struct2_id in by_struct:
             project.superpose.reset()
+        if project.superpose.last_tm_result is not None:
+            tm_mob = project.superpose.last_tm_result.get("mobile_id")
+            tm_tgt = project.superpose.last_tm_result.get("target_id")
+            if tm_mob in by_struct or tm_tgt in by_struct:
+                project.superpose.last_tm_result = None
         project.ensure_active_structure()
         project.dirty_structure_ids = None
 
@@ -446,6 +462,8 @@ class DeleteResiduesCommand(Command):
             project.alignment.restore_snapshot(self._before_align)
         if self._before_selected is not None:
             project.selected_residues = set(self._before_selected)
+        if self._before_tm_result is not None:
+            project.superpose.last_tm_result = self._before_tm_result
         project.active_structure_id = self._before_active_id
         project.ensure_active_structure()
         project.dirty_structure_ids = None
